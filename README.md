@@ -115,6 +115,18 @@ current split with three to five seeds and lcc (`stage2/kfold_pano.py --unet-con
 
 - A larger ResNet50 encoder does not help (seed 0, cross-validation against ResNet34: hit rate −0.9 points, 95% CI −2.9
   to +1.1; mf Dice −0.019, p = 0.013; ian Dice −0.016, p = 0.001), so ResNet34 is kept.
+- Neither a hybrid encoder nor extra position cues help (seed 0, five folds, cross-validation hit rate against ResNet34; the
+  criterion fixed before training was a lower 95% bound above zero):
+  - a SegFormer MiT-b2 transformer encoder with the same U-Net decoder (27.5 M parameters against 24.5 M): −0.18 points
+    (95% CI −2.48 to +2.06); test mf Dice −0.032 (95% CI −0.057 to −0.011);
+  - the stage-1 tooth masks (all lower teeth, and the premolars) as two extra input channels: −1.25 points (−3.45 to +1.09),
+    with more ROIs left without any foramen prediction;
+  - a foramen-centre heatmap head (Gaussian with the foramen's own radius) that picks which predicted region to keep:
+    −0.36 points (−2.56 to +1.84); it turns some far misses into near misses or empty predictions.
+
+  All three match ResNet34 on ROIs where the foramen is visible and differ only where it is not, which points to the image,
+  not the architecture, as the limit (`stage2/kfold_unet_variants.py` configurations `mit_b2_aug`, `r34_imagenet_aug_tooth`,
+  `r34_imagenet_aug_heat`; `stage2/tooth_prior.py`, `stage2/arch_prior_eval.py`).
 - CLAHE does not beat the light unsharp mask.
 
 ![CLAHE minus unsharp mask, with confidence intervals](docs/figures/preprocessing.svg)
@@ -136,6 +148,23 @@ most uncertain ROIs to a clinician raises the hit rate on the rest from 87.8% to
 vote) (`analysis/pano_uncertainty.py`, `analysis/uncertainty_ci.py`).
 
 ![Hit rate on retained ROIs by share referred to a clinician](docs/figures/referral.svg)
+
+As a single number, the area under the risk–coverage curve (misses, ROIs kept in order of disagreement) is 0.040 in
+cross-validation (95% CI 0.018–0.067; random order 0.122, perfect order 0.008) and 0.015 on the test set (0.002–0.035;
+random 0.073, perfect 0.003).
+
+**Comparison with studies that exclude unclear images.** Published foramen detectors usually drop radiographs on which
+experts cannot locate the foramen. Here the foramen was judged visible on 42% of ROIs. Restricted to those, the hit rate
+is 98.3% in cross-validation and 100% on the test set, against 87.8% and 92.7% on all ROIs, so numbers from such studies
+should be compared with the first pair. Keeping the same 42% chosen by lowest disagreement instead of by a person gives
+97.5% and 98.3%, not significantly different from the visibility-based choice (−0.8 points, 95% CI −3.2 to +1.8; −1.7,
+−5.5 to 0.0) (`analysis/lit_compare.py`).
+
+**Referral thresholds with a guarantee.** Calibrating the disagreement threshold on cross-validation with conformal risk
+control bounds the expected share of ROIs that are accepted but missed. At a 5% bound the test set keeps 86.1% of ROIs
+with 2.0% accepted misses; at 3%, 63.8% with 1.3%; no test run exceeded its bound (each test fold's five-seed ensemble
+counted as one run). The same calibration does not carry over to tooth position: thresholds set on cross-validation
+exceeded their bound on the test set (exploratory; `analysis/conformal_refer.py`).
 
 <sub>[↑ Contents](#contents)</sub>
 
@@ -298,6 +327,8 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `stage2/mf_postproc.py` | Keep the largest connected foramen region (lcc, standard pipeline) |
 | `analysis/pano_stats.py`, `analysis/seed_bootstrap.py`, `analysis/hit_threshold.py` | Paired tests, patient-level bootstrap across seeds, hit-threshold sensitivity |
 | `analysis/pano_visibility.py`, `analysis/pano_uncertainty.py`, `analysis/uncertainty_ci.py` | Visibility-stratified results; model disagreement as an uncertainty score, with confidence intervals |
+| `analysis/lit_compare.py`, `analysis/conformal_refer.py` | Risk–coverage area and comparison with exclusion-based studies; referral thresholds calibrated with conformal risk control |
+| `stage2/tooth_prior.py`, `stage2/arch_prior_eval.py` | Stage-1 tooth masks drawn back onto the ROIs as extra inputs; evaluation of the hybrid-encoder, tooth-input and heatmap variants (none adopted) |
 | `stage2/quality_errors.py`, `stage2/quality_methods.py`, `stage2/quality_train_eval.py`, `stage2/quality_gate.py`, `stage2/visible_headroom.py` | Error analysis by image quality; inference- and training-side fixes, a visibility classifier and a classical detector (none adopted) |
 | `stage1/stage1_eval.py`, `stage1/stage1_failures.py`, `analysis/e2e_eval.py`, `analysis/e2e_seeds.py` | Stage-1 validation and the end-to-end comparison with manual ROIs |
 | `position/mf_position.py`, `position/mf_position_eval.py`, `position/position_server.py` | Tooth-position rule, its evaluation, and a browser labeling tool (also for abnormal-dentition and blind relabeling) |
@@ -306,7 +337,7 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `position/fdi_flag.py`, `position/side_count_flag.py`, `position/gap_flag.py`, `position/flag_patterns.py` | Flags for missing teeth or wrong FDI numbering: agreement of two numberings, left/right tooth count, inter-tooth gaps (gaps added nothing); flag patterns |
 | `position/position_referral.py`, `position/referral_combo.py` | Referral over all sides: disagreement, boundary margin, mirrored-image flag |
 | `position/cascade_position.py`, `position/position_improve.py`, `position/mf_position_sensitivity.py` | Tooth position with the cascade's outputs; centroid and width corrections; sensitivity near the rule's boundaries |
-| `position/midline_rule.py`, `position/midline_teeth32.py`, `position/midline_overlays.py`, `position/midline_review_server.py` | Exploratory midline rule and its label-free checks |
+| `position/midline_rule.py`, `position/midline_teeth32.py`, `position/midline_overlays.py`, `position/midline_review_server.py`, `position/position_rules.py` | Midline rule: exploratory version, label-free checks, and the fixed definition with its boundary-margin threshold |
 | `stage1/stage1_lines_robust.py`, `stage1/lines_breakdown.py`, `stage1/stage1_flag_robust.py`, `stage1/flipflag_compare.py` | Stability of stage-1 tooth-axis lines under image changes; mirrored-image flag |
 | `stage1/stage1_int8.py`, `stage1/stage_imgsz.py`, `stage1/yolo_int8_export.py`, `stage1/stage1_split.py` | INT8 and lower resolution for the tooth models; stage-1 time breakdown |
 | `stage1/teeth32_adapt.py` | Self-training of the 32-class tooth model on unlabeled radiographs |

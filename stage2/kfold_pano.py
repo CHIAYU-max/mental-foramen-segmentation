@@ -18,7 +18,7 @@ from stage2.compare_preprocessing import collect_images
 from stage2.compare_yolo_unet import GT_DIR, IMAGES_DIR, IOU, NAMES, ROOT, index_files, load_gt
 from stage2.eval_kfold_variants import MIN_CONF
 from stage2.kfold_patient import DATASET, PATIENT_MAP, UNET_TAG, save_masks
-from stage2.kfold_unet_variants import CONFIGS, build_model, fold_paths, predict_masks, train
+from stage2.kfold_unet_variants import CONFIGS, build_model, fold_paths, predict_masks, sample_prior, train
 from stage2.kfold_yolo_unet import K_FOLDS, SEED, SPLIT_SEED, UNET_ARGS, YOLO_ARGS
 from analysis.paper_metrics import image_metrics, read_masks
 from stage2.predict_unet import DEVICE
@@ -229,7 +229,8 @@ def predict_fold(model, fold, project, out_dir, test_paths):
         for dataset, _, paths in sets:
             for path in paths:
                 image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-                save_masks(predict_masks(unet, image, CONFIGS[UNET_CONFIG]["size"]), out_dir / "masks" / dataset / tag / f"fold{fold}" / f"{path.stem}.png")
+                prior = sample_prior(CONFIGS[UNET_CONFIG], path, image.shape)
+                save_masks(predict_masks(unet, image, CONFIGS[UNET_CONFIG]["size"], prior), out_dir / "masks" / dataset / tag / f"fold{fold}" / f"{path.stem}.png")
         del unet
         return
     yolo = YOLO(yolo_dir(project, tag, fold) / "weights" / "best.pt")

@@ -20,6 +20,7 @@ from stage2.kfold_yolo_unet import OUT_DIR as BASE_DIR
 from stage2.predict_unet import DEVICE, DoubleConv
 from stage2.rerank_candidates import BASELINE as YOLO_VARIANT
 from stage2.rerank_candidates import csv_path as yolo_csv_path
+from stage2.tooth_prior import PRIOR_CH, load_prior
 
 # 用 kfold_yolo_unet.py 的同一份 K 折切分,訓練不同預訓練與訓練設定的 U-Net,
 # 再與原本從零訓練的 U-Net(unet_scratch)以及 YOLO 逐張成對比較
@@ -57,6 +58,17 @@ CONFIGS = {
     #   oversample = 依檔名批次加權抽樣(每個 epoch 抽樣數不變,只改比例)
     "r34_imagenet_aug_quality": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, quality=0.5),
     "r34_imagenet_aug_hard2": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, oversample={"second": 2.0}),
+    # 2026-12-01 架構與輸入(使用者要求「都幫我嘗試」,判準見 run_arch_prior.sh):
+    #   mit_b2_aug: hybrid U-Net = SegFormer 的 MiT-b2 編碼器(transformer,ImageNet 預訓練)+ smp 的 U-Net 解碼器(CNN),
+    #               2,750 萬參數(R34 U-Net 2,450 萬);lr 1e-4(transformer 編碼器用 3e-4 偏高,SegFormer 原文 6e-5,解碼器從零訓練取中間),其餘同 r34_imagenet_aug
+    #   r34_imagenet_aug_tooth: 同 r34_imagenet_aug,另外輸入第一階段的牙齒遮罩 2 個通道(tooth_prior.py: 下顎牙齒、x4 / x5);
+    #               遮罩經一個零初始化的 7×7 卷積加到 stem 的第一個卷積輸出,所以訓練開始時與 r34_imagenet_aug 完全相同
+    "mit_b2_aug": dict(arch="smp_mit_b2", pretrained=True, aug="strong", size=(512, 512), lr=1e-4),
+    "r34_imagenet_aug_tooth": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, prior=True),
+    # 2026-12-01 頦孔中心熱圖輔助輸出(借鑑地標偵測;判準見 run_heatmap.sh): 輸出頭多 1 個通道 = 頦孔中心熱圖(高斯,sigma = 該張 GT 頦孔的
+    #   等效半徑 R,和命中的定義同尺度;在增強之後從增強過的標註算),loss 多一項 BCE(權重 1);推論時頦孔只留「熱圖總和最大」的連通區塊
+    #   (取代 lcc 的「面積最大」)。其餘同 r34_imagenet_aug。
+    "r34_imagenet_aug_heat": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, heat=1.0),
 }
 BASE_TAG = "unet_scratch"
 ENCODER_CHANNELS = {"resnet18": [64, 64, 128, 256, 512], "resnet34": [64, 64, 128, 256, 512], "resnet50": [64, 256, 512, 1024, 2048]}
@@ -67,11 +79,16 @@ WEIGHTS_DIR = OUT_DIR / "weights"
 
 
 class ResNetUNet(nn.Module):
-    def __init__(self, arch, pretrained, num_classes, decoder=DECODER_CHANNELS, half_head=False):
+    def __init__(self, arch, pretrained, num_classes, decoder=DECODER_CHANNELS, half_head=False, prior_ch=0):
         super().__init__()
         self.half_head = half_head
         net = getattr(torchvision.models, arch)(weights="IMAGENET1K_V1" if pretrained else None)
         self.stem = nn.Sequential(net.conv1, net.bn1, net.relu)
+        # 2026-12-01 prior_ch > 0: 輸入的第 2 個通道起是牙齒遮罩,經零初始化的卷積加到 conv1 的輸出(prior_ch = 0 時與原本相同)
+        self.prior_ch = prior_ch
+        if prior_ch:
+            self.prior_conv = nn.Conv2d(prior_ch, net.conv1.out_channels, 7, stride=2, padding=3, bias=False)
+            nn.init.zeros_(self.prior_conv.weight)
         self.pool = net.maxpool
         self.layers = nn.ModuleList([net.layer1, net.layer2, net.layer3, net.layer4])
         # 輸入是 0~1 的單通道灰階,複製成三通道並套用 ImageNet 的正規化
@@ -91,8 +108,13 @@ class ResNetUNet(nn.Module):
 
     def forward(self, x):
         size = x.shape[-2:]
-        x = (x.repeat(1, 3, 1, 1) - self.mean) / self.std
-        features = [self.stem(x)]
+        if self.prior_ch:
+            prior, x = x[:, 1:], x[:, :1]
+            x = (x.repeat(1, 3, 1, 1) - self.mean) / self.std
+            features = [self.stem[2](self.stem[1](self.stem[0](x) + self.prior_conv(prior)))]
+        else:
+            x = (x.repeat(1, 3, 1, 1) - self.mean) / self.std
+            features = [self.stem(x)]
         x = self.pool(features[0])
         for layer in self.layers:
             x = layer(x)
@@ -107,31 +129,94 @@ class ResNetUNet(nn.Module):
         return self.head(F.interpolate(x, size=size, mode="bilinear", align_corners=False))
 
 
+class SmpUNet(nn.Module):
+    # 2026-12-01 segmentation_models_pytorch 的 U-Net(例如 MiT-b2 編碼器);輸入與 ResNetUNet 相同(0~1 單通道,複製成三通道 + ImageNet 正規化)
+    def __init__(self, encoder, pretrained, num_classes):
+        super().__init__()
+        import segmentation_models_pytorch as smp
+        self.net = smp.Unet(encoder, encoder_weights="imagenet" if pretrained else None, in_channels=3, classes=num_classes)
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, x):
+        return self.net((x.repeat(1, 3, 1, 1) - self.mean) / self.std)
+
+
 def build_model(config):
     if config["arch"] == "unet":
         return UNet(len(NAMES) + 1)
-    return ResNetUNet(config["arch"], config["pretrained"], len(NAMES) + 1, config.get("decoder", DECODER_CHANNELS), config.get("half_head", False))
+    if config["arch"].startswith("smp_"):
+        return SmpUNet(config["arch"][4:], config["pretrained"], len(NAMES) + 1)
+    return ResNetUNet(config["arch"], config["pretrained"], len(NAMES) + 1 + (1 if config.get("heat") else 0), config.get("decoder", DECODER_CHANNELS),
+                      config.get("half_head", False), prior_ch=PRIOR_CH if config.get("prior") else 0)
+
+
+MF_IDX = next(c for c, n in NAMES.items() if n == "mf") + 1
+
+
+def heat_target(y):
+    # 2026-12-01: (n, H, W) 類別圖 → (n, H, W) 頦孔中心熱圖,sigma = 等效半徑 R(沒有頦孔的為 0)
+    mf = (y == MF_IDX).float()
+    area = mf.sum((1, 2))
+    h, w = y.shape[-2:]
+    yy = torch.arange(h, device=y.device, dtype=torch.float32).view(1, h, 1)
+    xx = torch.arange(w, device=y.device, dtype=torch.float32).view(1, 1, w)
+    cy = (mf * yy).sum((1, 2)) / area.clamp(min=1)
+    cx = (mf * xx).sum((1, 2)) / area.clamp(min=1)
+    r = (area / math.pi).sqrt().clamp(min=2)
+    d2 = (yy - cy.view(-1, 1, 1)) ** 2 + (xx - cx.view(-1, 1, 1)) ** 2
+    heat = torch.exp(-d2 / (2 * r.view(-1, 1, 1) ** 2))
+    return heat * (area > 0).float().view(-1, 1, 1)
+
+
+def pick_by_heat(mf, heat):
+    # 頦孔只留熱圖總和最大的連通區塊(沒有頦孔時不變)
+    if not mf.any():
+        return mf
+    n, labels = cv2.connectedComponents(mf.astype(np.uint8))
+    if n <= 2:
+        return mf
+    sums = np.bincount(labels.ravel(), weights=heat.ravel(), minlength=n)
+    sums[0] = -1
+    return labels == int(np.argmax(sums))
+
+
+def model_input(image, size, prior=None):
+    # (1, C, H, W): 灰階影像,prior(tooth_prior.load_prior 的 (PRIOR_CH, h, w))有給時接在後面
+    x = cv2.resize(image, (size[1], size[0]), interpolation=cv2.INTER_AREA).astype(np.float32)[None] / 255
+    if prior is not None:
+        x = np.concatenate([x, np.stack([cv2.resize(p, (size[1], size[0]), interpolation=cv2.INTER_AREA) for p in prior])])
+    return torch.from_numpy(x)[None]
 
 
 @torch.inference_mode()
-def predict_masks(model, image, size):
+def predict_masks(model, image, size, prior=None):
     # 回傳原圖解析度的 {類別: bool 遮罩}
     h, w = image.shape
-    x = cv2.resize(image, (size[1], size[0]), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
-    logits = model(torch.from_numpy(x)[None, None].to(DEVICE))
-    pred = F.interpolate(logits, size=(h, w), mode="bilinear", align_corners=False).argmax(1)[0].cpu().numpy()
-    return {cls: pred == c + 1 for c, cls in NAMES.items()}
+    logits = model(model_input(image, size, prior).to(DEVICE))
+    n_seg = len(NAMES) + 1
+    up = F.interpolate(logits, size=(h, w), mode="bilinear", align_corners=False)
+    pred = up[:, :n_seg].argmax(1)[0].cpu().numpy()
+    masks = {cls: pred == c + 1 for c, cls in NAMES.items()}
+    if logits.shape[1] > n_seg:  # 2026-12-01 熱圖輔助輸出: 頦孔只留熱圖總和最大的區塊
+        masks["mf"] = pick_by_heat(masks["mf"], torch.sigmoid(up[0, n_seg]).float().cpu().numpy())
+    return masks
 
 
-def to_tensors(samples, size):
+def sample_prior(config, path, shape):
+    # 2026-12-01: config 有 prior 時讀這個 ROI 的牙齒遮罩,否則 None
+    return load_prior(Path(path).stem, shape) if config.get("prior") else None
+
+
+def to_tensors(samples, size, config=None):
     xs, ys = [], []
-    for _, image, gt in samples:
+    for path, image, gt in samples:
         mask = np.zeros(image.shape, dtype=np.uint8)
         for c, cls in NAMES.items():
             mask[gt[cls]] = c + 1
-        xs.append(cv2.resize(image, (size[1], size[0]), interpolation=cv2.INTER_AREA))
+        xs.append(model_input(image, size, sample_prior(config or {}, path, image.shape))[0])
         ys.append(cv2.resize(mask, (size[1], size[0]), interpolation=cv2.INTER_NEAREST))
-    x = torch.from_numpy(np.stack(xs)).float().div(255).unsqueeze(1)
+    x = torch.stack(xs)
     y = torch.from_numpy(np.stack(ys)).long()
     return x, y
 
@@ -153,6 +238,8 @@ def augment(x, y, strong, hflip=True):
         y = F.grid_sample(y[:, None].float(), grid, mode="nearest", padding_mode="zeros", align_corners=False)[:, 0].long()
     contrast = 1 + (torch.rand(n, 1, 1, 1, device=x.device) - 0.5) * 0.4
     brightness = (torch.rand(n, 1, 1, 1, device=x.device) - 0.5) * 0.2
+    if x.shape[1] > 1:  # 2026-12-01: 有牙齒遮罩通道時,亮度對比只改影像通道(單通道時與原本相同)
+        return torch.cat([((x[:, :1] - 0.5) * contrast + 0.5 + brightness).clamp(0, 1), x[:, 1:]], dim=1), y
     return ((x - 0.5) * contrast + 0.5 + brightness).clamp(0, 1), y
 
 
@@ -187,11 +274,11 @@ def quality_augment(x, prob, only=None):
     return out
 
 
-def val_dice(model, samples, size):
+def val_dice(model, samples, size, config=None):
     model.eval()
     scores = []
-    for _, image, gt in samples:
-        masks = predict_masks(model, image, size)
+    for path, image, gt in samples:
+        masks = predict_masks(model, image, size, sample_prior(config or {}, path, image.shape))
         scores += [pixel_metrics(masks[cls], gt[cls])["dice"] for cls in NAMES.values()]
     return sum(scores) / len(scores)
 
@@ -218,7 +305,7 @@ def train(name, config, fold, epochs, base_dir=BASE_DIR, weights_dir=None, seed=
     weights_dir = weights_dir or WEIGHTS_DIR
     torch.manual_seed(seed)
     train_paths = fold_paths(fold, "train", base_dir) + list(extra or [])
-    train_x, train_y = to_tensors(load_samples(train_paths), config["size"])
+    train_x, train_y = to_tensors(load_samples(train_paths), config["size"], config)
     # 2026-11-05: oversample 設定時依檔名批次加權抽樣(預設設定不受影響)
     sample_w = torch.tensor([config["oversample"].get(Path(q).stem.split("_")[0], 1.0) for q in train_paths]) if config.get("oversample") else None
     val_samples = load_samples(fold_paths(fold, "val", base_dir))
@@ -247,7 +334,12 @@ def train(name, config, fold, epochs, base_dir=BASE_DIR, weights_dir=None, seed=
                 x = quality_augment(x, config["quality"], config.get("quality_only"))
             with torch.autocast(DEVICE, enabled=use_amp):
                 logits = model(x)
-                loss = F.cross_entropy(logits, y) + dice_loss(logits, y)
+                if config.get("heat"):  # 2026-12-01: 最後一個通道是頦孔中心熱圖
+                    n_seg = len(NAMES) + 1
+                    loss = (F.cross_entropy(logits[:, :n_seg], y) + dice_loss(logits[:, :n_seg], y)
+                            + config["heat"] * F.binary_cross_entropy_with_logits(logits[:, n_seg].float(), heat_target(y)))
+                else:
+                    loss = F.cross_entropy(logits, y) + dice_loss(logits, y)
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -255,7 +347,7 @@ def train(name, config, fold, epochs, base_dir=BASE_DIR, weights_dir=None, seed=
             losses.append(loss.item())
         scheduler.step()
 
-        dice = val_dice(model, val_samples, config["size"])
+        dice = val_dice(model, val_samples, config["size"], config)
         if dice > best_dice and save_best({"epoch": epoch, "model_state_dict": model.state_dict(), "mean_dice": dice}, best_path):
             best_dice = dice
         print(f"[{name} fold{fold}] epoch {epoch}/{epochs} loss {sum(losses) / len(losses):.4f} val dice {dice:.4f} (best {best_dice:.4f})")
