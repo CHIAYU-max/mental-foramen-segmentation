@@ -35,6 +35,7 @@ from deployment.int8_quant import unet_input
 from stage2.kfold_patient import UNET_TAG
 from stage2.kfold_unet_variants import CONFIGS
 from position.mf_position import centroid, classify, contour, reference_lines
+from position.position_rules import MID_MARGIN, classify_mid, margin_mid
 from stage2.mf_postproc import largest
 from data.mf_unsharp_mask import unsharp_mask
 from analysis.pano_uncertainty import iou
@@ -131,6 +132,10 @@ class Pre:
 
 def cascade(models, gray, clock):
     # 2026-11-14: FIRST(--first-tag)= 混合式串接,先跑兩個便宜的模型(第 0、1 折),一致就停;有分歧改跑 models 五折多數決(便宜模型的輸出不用)
+    if CASCADE_OUT == "full":
+        # 2026-11-19 --cascade-out full(使用者要求的 golden model): 不串接,五折全跑、逐像素多數決 + lcc(= 主結果的五折 ensemble)
+        preds = [clock("stage2_model", m, gray) for m in models]
+        return clock("stage2_post", lambda: (lambda v: {**v, "mf": largest(v["mf"])})(vote(preds))), len(preds)
     preds = [clock("stage2_model", m, gray) for m in (FIRST or models[:2])]
     a, b = preds[0]["mf"], preds[1]["mf"]
     extra = 0
@@ -147,6 +152,12 @@ def cascade(models, gray, clock):
 
 FIRST, FIRST_TAG, PRE = None, None, None  # --first-tag / --pre
 FLIP_FLAG = False  # --flip-flag
+# 2026-11-18 --gap-flag(預設 0 = 關;建議值 1.8): 牙距旗標(gap_flag.py,使用者提議)。該象限相鄰牙中心水平距離 / 平均,一端是 x3–x6 的最大值 ≥ 門檻就轉介。
+#   測試集(score_slimhalf 上): 靜默錯誤 4.4% → 2.9%、轉介 +3.5 點,但事先定的判準差 0.2 側沒過 → 只留選項,使用者 11/18 未決定採用。
+GAP_FLAG = 0.0
+# 2026-11-18 --rule: 牙位規則。使用者決定換成中線規則(position_reports.py midline: 中線 18 對現行 4,p 0.004);
+#   測試集的中線規則標準答案要等盲標(11/28),在那之前命令列預設仍是 center,評分用 --rule midline 另存一份。
+RULE = "center"
 FAST_ARGMAX = True  # 2026-11-14 使用者確認設為預設(輸出逐位元相同);--no-fast-argmax 可關
 MARGIN_REFER = 0.138  # --margin-refer: 邊界距離(個半寬)小於此值就轉介;0 = 關。2026-11-14 使用者確認加入正式部署版本(門檻 = 開發集預測頦孔 margin 的第 10 百分位,referral_combo.py)
 CASCADE_OUT = "intersection"
@@ -196,6 +207,26 @@ def _load_yolo(kind):
     return Sized(Device(teeth, device="intel:cpu"), 1024), Device(t32, device="intel:cpu")
 
 
+def judge(poly, lines):
+    # 牙位(字串;無法判定為 ""): RULE = "center" 中央一半(11/18 以前)/ "midline" 中線規則(position_rules,11/18 使用者決定換定義)
+    if RULE == "midline":
+        return str(classify_mid(poly, lines) or "")
+    return str(classify(poly, lines, "center")[0] or "")
+
+
+def gap_flag(lower, q):
+    # 與 gap_flag.gap_ratio 相同(那邊讀 items.json 的輪廓,這裡用即時的 contour,平移不影響距離)
+    side = sorted((t for t in lower if t.get("quadrant") == q and len(t.get("fdi_id", "")) == 2 and t["fdi_id"][0] == str(q)),
+                  key=lambda t: int(t["fdi_id"][1]))
+    if len(side) < 3:
+        return 0
+    cx = [float(np.mean(contour(t)[:, 0])) for t in side]
+    d = np.abs(np.diff(cx))
+    r = d / d.mean()
+    near = [r[i] for i in range(len(r)) if side[i]["fdi_id"][1] in "3456"]
+    return int(bool(near) and max(near) >= GAP_FLAG)
+
+
 def stage1(img, teeth, model32, clock):
     # 回傳 (lower, rois{side: box}, sides{quadrant: (lines, flag_fdi, flag_side, notes)})
     _, lower = clock("stage1", process_and_separate_jaws, img, teeth)
@@ -223,6 +254,8 @@ def stage1(img, teeth, model32, clock):
             return int(any(st[n] != "same" for n in "456")), int(count[other] - count[str(q)] >= 1), st
         flag_fdi, flag_side, st = clock("flags", flags)
         sides[q] = (lines, flag_fdi, flag_side, st)
+        if GAP_FLAG:
+            sides.setdefault("gap", {})[q] = clock("flags", gap_flag, lower, q)
     if FLIP_FLAG:
         # 2026-11-14 --flip-flag: 全景片水平翻轉再跑一次第一階段,side_rows 用它的參考線再判一次牙位,兩次不同就轉介(stage1_flag_robust.py 的 flipP)
         def flip():
@@ -246,11 +279,13 @@ def side_rows(img, rois, sides, models, clock):
             poly = largest_contour(pred["mf"])
             if poly is None or not lines:
                 return ""
-            return str(classify(poly + (x1, y1), lines, "center")[0] or "")
+            return judge(poly + (x1, y1), lines)
         pos = clock("position", position)
         # 2026-11-14: 預測頦孔質心到最近判定邊界(|d| = 0.5 × 半寬)的距離 / 半寬(同 position_seeds.margin),給「邊界距離轉介」用
         def boundary_margin():
             poly = largest_contour(pred["mf"]) + (x1, y1)
+            if RULE == "midline":  # 2026-11-18: 中線規則的判定邊界(position_rules.margin_mid)
+                return round(margin_mid(poly, lines), 4)
             m = centroid(poly)
             vals = []
             for c, _, nrm in lines.values():
@@ -264,12 +299,13 @@ def side_rows(img, rois, sides, models, clock):
                 poly = largest_contour(pred["mf"]) + (x1, y1)
                 poly = np.column_stack([sides["w"] - 1 - poly[:, 0], poly[:, 1]])
                 lf = sides["flip"][q]
-                return int(not lf or str(classify(poly, lf, "center")[0] or "") != pos)
+                return int(not lf or judge(poly, lf) != pos)
             flag_flip = clock("position", flipped)
+        flag_gap = sides.get("gap", {}).get(q, 0)
         rows[q] = {"side": side, "quadrant": q, "models_run": n, "mf_found": int(pred["mf"].any()), "pred": pos,
                    "flag_fdi": flag_fdi, "flag_side": flag_side, "flag_flip": flag_flip, "margin": margin,
-                   "flag_margin": int(margin != "" and margin < MARGIN_REFER),
-                   "refer": int(pos == "" or flag_fdi or flag_side or flag_flip or (margin != "" and margin < MARGIN_REFER)),
+                   "flag_margin": int(margin != "" and margin < MARGIN_REFER), "flag_gap": flag_gap,
+                   "refer": int(pos == "" or flag_fdi or flag_side or flag_flip or flag_gap or (margin != "" and margin < MARGIN_REFER)),
                    **{f"x{k}": st[k] for k in "456"}}
         masks[q] = ((x1, y1, x2, y2), pred)
     return rows, masks
@@ -343,7 +379,7 @@ OVERLAYS = {"ded574b5-45a0-4f42-8737-46345c09c238": "最佳效能", "961cc777-25
 def environment():
     # 2026-11-14(使用者同意): 計時前記錄電源狀態、電量、電源模式與當下的 CPU 使用率;11/14 下午曾在電池供電時量到每張 3.8 s(正常約 0.9 s)
     # 2026-11-17: 改用 timing_env.snapshot(),另外記可用記憶體、分頁檔用量與 OMEN 模式(--omen-mode)
-    import deployment.timing_env as timing_env
+    import deployment.timing_env
     return timing_env.snapshot()
 
 
@@ -381,7 +417,7 @@ def run_time(args, out):
     write(out / "timing.csv", rows)
     write(out / "per_side.csv", sides_out)
     import openvino as ov
-    import deployment.timing_env as timing_env
+    import deployment.timing_env
     end = environment()
     try:
         grow = int(end["pagefile_mb"]) - int(env["pagefile_mb"])
@@ -443,7 +479,8 @@ def run_score(args, out):
                 for q in (3, 4):
                     if (pano, q) in alias_of:
                         r = srows.get(q) or {"side": "", "quadrant": q, "models_run": 0, "mf_found": 0, "pred": "",
-                                             "flag_fdi": sides[q][1], "flag_side": sides[q][2], "flag_flip": 0, "margin": "", "flag_margin": 0, "refer": 1}
+                                             "flag_fdi": sides[q][1], "flag_side": sides[q][2], "flag_flip": 0, "margin": "", "flag_margin": 0,
+                                             "flag_gap": sides.get("gap", {}).get(q, 0), "refer": 1}
                         rows.append({"seed": seed, "pano": pano, "alias": alias_of[(pano, q)], **r})
                 for stem, side, x, y, w, h in rois_gt.get(pano, []):
                     q = QUADRANT[side]
@@ -622,11 +659,16 @@ def main():
     # 2026-11-13 定為正式部署版本: 第一階段 OpenVINO FP32 + 32 類 INT8(ov_mixed)、U-Net INT8 串接式聯集輸出
     parser.add_argument("--yolo", choices=["pt", "ov_fp32", "ov_int8", "ov_mixed"], default=None,
                         help="兩個牙齒模型的格式;預設 ov_mixed(正式部署版本);--openvino-yolo 為舊寫法 = ov_fp32")
-    parser.add_argument("--cascade-out", choices=["intersection", "union"], default="union",
-                        help="串接式只跑兩折時的輸出;預設 union(正式部署版本),11/13 上午的 score 是 intersection")
+    parser.add_argument("--cascade-out", choices=["intersection", "union", "full"], default="union",
+                        help="串接式只跑兩折時的輸出;預設 union(正式部署版本),11/13 上午的 score 是 intersection;full = 不串接、五折全跑多數決(golden model)")
     # 2026-11-13 晚(使用者確認)正式部署版本再加: 第一階段後處理只算框內(逐像素相同)、32 類模型 imgsz 640
     parser.add_argument("--no-fast-masks", dest="fast_masks", action="store_false",
                         help="關掉 fast_masks.py(第一階段原圖解析度 mask 只算框內,逐像素相同;預設開)")
+    parser.add_argument("--fast-contours", dest="fast_contours", action="store_true", default=True,
+                        help="第一階段 masks.xy 的 findContours 只在每顆牙的非零範圍內找(fast_masks.masks2segments_fast,輪廓逐點相同;"
+                             "2026-12-05 筆電 time11 第一階段每張省約 30 ms,使用者決定設為預設)")
+    parser.add_argument("--no-fast-contours", dest="fast_contours", action="store_false",
+                        help="改回 ultralytics 原本的 masks2segments(12/5 以前的做法,結果相同、較慢)")
     parser.add_argument("--unet-tag", help="第二階段用這個設定的權重(kfold_unet_variants.CONFIGS);預設 r34_imagenet_aug_slimhalf(2026-11-18 起的正式部署版本),"
                         "r34_imagenet_aug = 11/18 以前的主模型;--device cuda 只支援主模型,沒指定時自動用主模型")
     parser.add_argument("--teeth-imgsz", type=int, default=1024)
@@ -636,29 +678,32 @@ def main():
     parser.add_argument("--pre", choices=["median3", "median3_zscore"], help="U-Net 推論前對 ROI 做 3×3 中值濾波(+ zscore)")
     parser.add_argument("--first-tag", help="混合式串接: 先跑這個設定的第 0、1 折(例如 r34_imagenet_aug_384),有分歧改跑主模型五折")
     # 2026-11-14(使用者確認)正式部署版本再加: 邊界距離轉介,預設 0.138;11/14 以前的結果是 0(關)
-    parser.add_argument("--margin-refer", type=float, default=0.138, help="預測頦孔離判定邊界不到這麼多個半寬就轉介;0 = 關(11/14 以前的結果)")
+    parser.add_argument("--margin-refer", type=float, default=None,
+                        help="預測頦孔離判定邊界不到這麼多個半寬就轉介;0 = 關(11/14 以前的結果)。預設依 --rule: center 0.138、midline 0.160(都是開發集第 10 百分位)")
+    parser.add_argument("--rule", choices=["center", "midline"], default="center", help="牙位規則: center 中央一半(預設,11/18 以前)/ midline 中線規則(11/18 決定換)")
     parser.add_argument("--fast-argmax", dest="fast_argmax", action="store_true", default=True, help="U-Net 輸出用直接比大小取類別(與 argmax 逐像素相同,每次呼叫省約 17 ms;預設開)")
     parser.add_argument("--no-fast-argmax", dest="fast_argmax", action="store_false", help="改回 torch.argmax(11/14 以前的做法,結果相同、較慢)")
     parser.add_argument("--allow-battery", action="store_true", help="計時: 電池供電時也照量(預設拒絕;結果不能和接電源的比較)")
     parser.add_argument("--allow-charging", action="store_true", help="計時: 充電中也照量(預設拒絕;充電中偏慢,結果要註明)")
     parser.add_argument("--flip-flag", action="store_true", help="多跑一次水平翻轉的第一階段,兩次的牙位不同就轉介(預設關;第一階段時間約 2 倍)")
+    parser.add_argument("--gap-flag", type=float, default=0.0, help="牙距旗標門檻(相鄰牙中心距 / 平均;建議 1.8);0 = 關(預設,11/18 判準未過,只留選項)")
     parser.add_argument("--baseline", help="評分: 另一次部署評分的資料夾名稱(compare_results/deploy_eval/ 底下),逐項配對比較")
     # 2026-11-16(使用者同意): 在背景視窗跑久了 Windows 會把行程節能排程(EcoQoS),第一階段慢約 1.5 倍;預設一開始就關掉節流
     parser.add_argument("--omen-mode", choices=["eco", "balanced", "performance", "unknown"],
                         help="計時: OMEN Gaming Hub 當時的模式(程式讀不到,手動填;記進 summary.md 與 timing_env_log.csv,2026-11-17)")
     parser.add_argument("--allow-throttle", action="store_true", help="不要關掉 Windows 的 power throttling(2026-11-16 以前的行為;背景執行時第一階段會慢約 1.5 倍)")
     args = parser.parse_args()
-    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF
+    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE
     # 2026-11-17: 只有 --time 才寫 timing_env_log.csv(評分不算計時);OMEN 模式由 --omen-mode 傳給 timing_env
     if args.omen_mode:
         os.environ["OMEN_MODE"] = args.omen_mode
     if not args.time:
         os.environ.setdefault("TIMING_ENV_LOG", "0")
     if not args.allow_throttle:
-        import deployment.no_throttle as no_throttle
+        import deployment.no_throttle
         THROTTLE_OFF = no_throttle.disable()
     elif args.time:
-        import deployment.timing_env as timing_env
+        import deployment.timing_env
         timing_env.begin()
     DEVICE = args.device
     if DEVICE == "cuda":
@@ -670,7 +715,11 @@ def main():
     elif args.precision == "fp16":
         raise SystemExit("--precision fp16 只用在 --device cuda")
     FAST_ARGMAX = args.fast_argmax
+    RULE = args.rule
+    if args.margin_refer is None:
+        args.margin_refer = MID_MARGIN if RULE == "midline" else 0.138
     FLIP_FLAG, MARGIN_REFER = args.flip_flag, args.margin_refer
+    GAP_FLAG = args.gap_flag
     FIRST_TAG, PRE = args.first_tag, args.pre
     if args.unet_tag is None:  # 2026-11-18: 正式部署版本 = 瘦身解碼器;GPU 版還沒有瘦身解碼器,維持主模型
         args.unet_tag = UNET_TAG if DEVICE == "cuda" else DEPLOY_UNET_TAG
@@ -678,8 +727,8 @@ def main():
     CASCADE_OUT = args.cascade_out
     TEETH_OV = args.teeth_ov
     if args.fast_masks:
-        import deployment.fast_masks as fast_masks
-        fast_masks.install()
+        import deployment.fast_masks
+        fast_masks.install(contours=args.fast_contours)
     if args.yolo is None:
         args.yolo = "ov_fp32" if args.openvino_yolo else "ov_mixed"
     out = OUT / (args.name or ("score" if args.score else f"time_{platform.node()}"))

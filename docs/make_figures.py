@@ -323,7 +323,8 @@ def low_bit():
 def deploy_latency():
     # 筆電 i5-13500H + RTX 4050,測試集 103 張;同一時段內才比(time9: 11/16 09:50–10:31,關掉 Windows 背景節流;time8: 11/15 10:41–10:49)
     # 2026-11-18: 加第三段 time10(11/18 07:52–08:04,E / S 交替 4 輪);瘦身解碼器 11/18 起是正式部署版本
-    s = Svg(860, 630, "Each speed-up in the deployed pipeline, measured within one session",
+    # 2026-12-05: 加第四段 time11(S / T 交替 4 輪);快速輪廓 12/5 起是正式部署版本(第一階段配對 −32 ms,第二階段差異是雜訊)
+    s = Svg(860, 760, "Each speed-up in the deployed pipeline, measured within one session",
             "Laptop, mean wall-clock time per radiograph, 103 test radiographs, Windows power throttling disabled for the process", "Latency per radiograph by configuration")
     rows1 = [("Integrated pipeline (13 Nov)", 1216, "c", "1216 ms"), ("+ 32-class model INT8, union", 1063, "c", "1063 ms"),
              ("+ box-only mask upsampling", 940, "c", "940 ms"), ("+ 32-class model at 640 px", 890, "c", "890 ms"),
@@ -333,10 +334,13 @@ def deploy_latency():
     rows2 = [("CPU, full decoder (INT8)", 800, "c", "800 ms"), ("RTX 4050, U-Net FP32", 217, "b", "217 ms"), ("RTX 4050, U-Net FP16", 194, "b", "194 ms")]
     s.text(24, b + 50, "Session 2 (15 Nov): CPU and laptop GPU", "t bold")
     b2 = hbars(s, rows2, 300, 700, b + 60, 0, 2400, [0, 500, 1000, 1500, 2000], lambda t: f"{t}", 32)
-    rows3 = [("CPU, full decoder (INT8)", 811, "c", "811 ms"), ("+ slim decoder (deployed)", 667, "a", "667 ms (−144 ms)")]
+    rows3 = [("CPU, full decoder (INT8)", 811, "c", "811 ms"), ("+ slim decoder", 667, "c", "667 ms (−144 ms)")]
     s.text(24, b2 + 50, "Session 3 (18 Nov, 4 alternating rounds): CPU", "t bold")
     b3 = hbars(s, rows3, 300, 700, b2 + 60, 0, 2400, [0, 500, 1000, 1500, 2000], lambda t: f"{t}", 32)
-    s.text(530, b3 + 40, "Milliseconds per radiograph", "s small", "middle")
+    rows4 = [("CPU, slim decoder", 649, "c", "649 ms"), ("+ fast contours (deployed)", 604, "a", "604 ms (stage 1 −32 ms)")]
+    s.text(24, b3 + 50, "Session 4 (5 Dec, 4 alternating rounds): CPU", "t bold")
+    b4 = hbars(s, rows4, 300, 700, b3 + 60, 0, 2400, [0, 500, 1000, 1500, 2000], lambda t: f"{t}", 32)
+    s.text(530, b4 + 40, "Milliseconds per radiograph", "s small", "middle")
     s.save("deploy_latency")
 
 

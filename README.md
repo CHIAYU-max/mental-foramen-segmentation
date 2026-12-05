@@ -209,7 +209,9 @@ Tooth position follows Tebo & Telford: which tooth the foramen lies beneath, jud
 `deployment/deploy_pipeline.py` runs the whole chain from a radiograph to a tooth position or a referral, and scores it
 against the labels (`--score`) or times it (`--time`). The deployed configuration:
 
-- stage 1 in FP32 at 1024 px, with masks upsampled only inside each tooth's box (bit-identical to the original, `deployment/fast_masks.py`);
+- stage 1 in FP32 at 1024 px, with masks upsampled only inside each tooth's box (bit-identical to the original, `deployment/fast_masks.py`), and
+  tooth contours traced only inside each mask's bounding region (identical contours on 22,334 masks from 895 non-test
+  radiographs, `deployment/fast_contours_check.py`; adopted on 5 Dec 2026, `--no-fast-contours` restores the original);
 - the 32-class tooth model in INT8 at 640 px, used only for the numbering flag;
 - the U-Net with a slim decoder (decoder channels halved to 128 / 64 / 32 / 32, output head at half resolution, then
   upsampled; adopted on 18 Nov 2026) in OpenVINO INT8 (NNCF post-training quantization) as a cascade: run two folds,
@@ -226,11 +228,15 @@ speed below.
 
 ![Latency per radiograph by configuration](docs/figures/deploy_latency.svg)
 
-- Speed: about 0.67 s per radiograph on a laptop CPU (i5-13500H, 662–672 ms over four rounds alternating with the full
-  decoder at 811 ms in the same session: −144 ms, 1.22× faster; p90 990 → 778 ms). With the full decoder, INT8 makes the
+- Speed: about 0.60 s per radiograph on a laptop CPU (i5-13500H, 604 ms, p90 699 ms, over four rounds alternating with
+  the previous configuration at 649 ms in the same session; the fast contours save 32 ms in stage 1, and the rest of the
+  difference is noise in stage 2). The slim decoder had saved 144 ms before that (811 → 667 ms in its own alternating
+  session, 1.22× faster; p90 990 → 778 ms). With the full decoder, INT8 makes the
   U-Net 3.0× faster and the whole pipeline 2.3× faster, and the RTX 4050 takes about 0.2 s (the GPU version is scored the
-  same as the CPU version, except a canal Dice 0.004–0.007 lower; it has no slim-decoder build yet). With the slim decoder,
-  46% of the CPU time is stage 1 and 39% the U-Net, so stage 1 is now the larger share.
+  same as the CPU version, except a canal Dice 0.004–0.007 lower; it has no slim-decoder build yet). With the slim decoder
+  (before the fast contours), 46% of the CPU time is stage 1 and 39% the U-Net, so stage 1 is now the larger share; a
+  profile of stage 1 on the server CPU put 117 of its 163 ms in the YOLO model and 46 ms in post-processing, which the
+  fast contours cut to 23 ms (`stage1/stage1_profile.py`).
 - What did not make it in: INT8 for stage 1 costs 2–4.5 points of tooth position, and mixed precision, accuracy-aware
   quantization and distillation QAT did not fix that without keeping most blocks in FP32 (`stage1/stage1_int8.py`);
   stage 1 below 1024 px fails the same check (`stage1/stage_imgsz.py`); 2:4 sparse weights are not faster on the CPU
@@ -307,6 +313,12 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 - Accuracy, as cross-validation hit rate against a pre-set margin of about 1 point: 4-bit activations fail; 2:4 sparsity
   works once the 32→3 output layer stays dense, and stacks with INT8 over five seeds (`hardware/qat_int4.py`,
   `hardware/sparse24.py`). The accelerator candidate is INT8 with 2:4 sparsity on 45 of 47 convolutions.
+- Two other compression routes were checked on the slim decoder and not taken (5 Dec 2026). Low-rank factorization
+  (SVD of each convolution, five folds) keeps 0.87 of the MACs at 95% of the weight energy, and at the same compression
+  its weight error is larger than N:M sparsity's (0.47 vs 0.35 at one half, 0.67 vs 0.59 at one quarter;
+  `hardware/lowrank_svd.py`). Skipping all-zero activation tiles is not worth hardware either: 55.9% of convolution
+  inputs are zero element by element, but only 0.20% of 8×8×16 tiles are all zero, and none in the decoder
+  (559 cross-validation ROIs, `hardware/zero_tiles.py`).
 
 ![Hit rate change for low-bit and sparse U-Nets](docs/figures/low_bit.svg)
 
@@ -342,6 +354,7 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `stage1/stage1_int8.py`, `stage1/stage_imgsz.py`, `stage1/yolo_int8_export.py`, `stage1/stage1_split.py` | INT8 and lower resolution for the tooth models; stage-1 time breakdown |
 | `stage1/teeth32_adapt.py` | Self-training of the 32-class tooth model on unlabeled radiographs |
 | `deployment/deploy_pipeline.py`, `deployment/fast_masks.py`, `deployment/score_from_csv.py` | Deployed pipeline: scoring, timing, CPU (OpenVINO) and GPU (PyTorch) versions |
+| `deployment/fast_contours_check.py`, `stage1/stage1_profile.py` | Point-by-point check of the fast tooth contours against the original; stage-1 profile |
 | `deployment/bottleneck.py`, `deployment/unet_call_split.py`, `deployment/unet_int8_bench.py`, `deployment/pipeline_timing.py` | Where accuracy and time are lost; U-Net call breakdown; INT8 against FP32 |
 | `deployment/int8_quant.py`, `deployment/int8_ensemble.py`, `deployment/cascade_infer.py`, `deployment/single_small_lcc.py`, `deployment/distill_ensemble.py` | INT8 quantization, the cascade, a small single model, ensemble distillation |
 | `deployment/unet_perf_count.py`, `deployment/perf_count_layers.py` | OpenVINO per-node CPU profile of the U-Net (fusion check) and its mapping back to layers, MACs and INT8 / FP32 speed |
@@ -351,6 +364,7 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `hardware/accel_deploy.py`, `hardware/skip_traffic.py` | The accelerator model on the deployed configuration, with skip and residual feature maps tracked per layer |
 | `hardware/timeloop_check.py`, `hardware/timeloop_followup.py`, `hardware/tiling_v2_check.py` | Cross-check of the accelerator model against Timeloop and Sparseloop (dense, full-speed and 2:4), and of the corrected tiling |
 | `hardware/qat_fx.py`, `hardware/qat_int4.py`, `hardware/sparse24.py`, `hardware/sparse_int8_verify.py`, `hardware/fx_diag.py`, `hardware/fx_seeds.py` | Quantization-aware training (INT8, 4-bit), 2:4 sparsity, integer and fixed-point verification |
+| `hardware/lowrank_svd.py`, `hardware/zero_tiles.py` | Low-rank factorization and all-zero activation tiles as alternatives to N:M sparsity (neither adopted) |
 | `stage2/unet_tta.py`, `stage2/pseudo_label.py`, `stage2/kfold_pseudo.py` | Flip test-time augmentation and semi-supervised training, neither adopted |
 | `analysis/unlabeled_pool.py`, `analysis/unlabeled_predict.py`, `analysis/unlabeled_shift.py` | Distribution check on unlabeled ROIs |
 | `stage1/fdi_tufts.py`, `stage1/tufts_teeth.py`, `stage1/teeth32_compare.py`, `analysis/tufts_eval.py`, `analysis/tufts_proxy.py`, `analysis/tufts_mf_eval.py` | Experiments on the external Tufts Dental Database; the data is not included |
