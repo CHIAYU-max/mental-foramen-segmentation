@@ -350,6 +350,9 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 - Fixed-point arithmetic for the RTL: a 16-bit requantization multiplier is enough; biases need 8 extra fractional bits in
   the accumulator, and residual additions should align both inputs and round once. With these the fixed-point model matches
   the integer model (five seeds: hit +0.04 points, mf Dice −0.0003; `hardware/fx_diag.py`, `hardware/fx_seeds.py`).
+  The same spec, unchanged, also holds on the accelerator candidate (slim decoder, INT8 1:4): against the 1:4 integer
+  model over five seeds, CV hit +0.11 points (95% CI −0.14 to +0.36) and CV mf Dice −0.0003 (CI −0.0015 to +0.0009),
+  with the pre-set criterion from the first check (`DENTAL_UNET_TAG=r34_imagenet_aug_slimhalf`, `--kind nm14`).
 
 <sub>[↑ Contents](#contents)</sub>
 
