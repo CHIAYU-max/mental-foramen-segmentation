@@ -69,6 +69,14 @@ CONFIGS = {
     #   等效半徑 R,和命中的定義同尺度;在增強之後從增強過的標註算),loss 多一項 BCE(權重 1);推論時頦孔只留「熱圖總和最大」的連通區塊
     #   (取代 lcc 的「面積最大」)。其餘同 r34_imagenet_aug。
     "r34_imagenet_aug_heat": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, heat=1.0),
+    # 2026-12-02 Attention U-Net(Oktay et al. 2018 的加法式 attention gate;判準見 run_attn.sh): 4 個 skip 各加一個 gate,
+    #   gating 訊號 = 放大到 skip 解析度的解碼器特徵;α = sigmoid(ψ(ReLU(W_x·skip + W_g·g))),skip 乘上 α 後才串接。
+    #   中間通道 = skip 通道的一半;ψ 的偏置初始化為 +3(α ≈ 0.95),所以訓練開始時接近 r34_imagenet_aug。其餘同 r34_imagenet_aug。
+    "r34_imagenet_aug_attn": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4, attn=True),
+    # 2026-12-02 全景片自監督預訓練(方向 A;判準見 run_ssl_nnunet.sh): 同 r34_imagenet_aug,但訓練開始前載入 ssl_pretrain.py
+    #   在無標註 ROI 池上做遮罩重建的權重(ImageNet 編碼器再繼續訓練 + 解碼器;最後的 1×1 輸出卷積仍隨機)。其餘設定、預算完全相同。
+    "r34_imagenet_aug_ssl": dict(arch="resnet34", pretrained=True, aug="strong", size=(512, 512), lr=3e-4,
+                                 init="compare_results/ssl_pretrain/r34_mim.pth"),
 }
 BASE_TAG = "unet_scratch"
 ENCODER_CHANNELS = {"resnet18": [64, 64, 128, 256, 512], "resnet34": [64, 64, 128, 256, 512], "resnet50": [64, 256, 512, 1024, 2048]}
@@ -78,8 +86,23 @@ OUT_DIR = ROOT / "compare_results" / "kfold_unet_variants_mf_559"
 WEIGHTS_DIR = OUT_DIR / "weights"
 
 
+class AttentionGate(nn.Module):
+    # 2026-12-02 加法式 attention gate(Oktay et al. 2018);x = skip 特徵,g = 已放大到同解析度的解碼器特徵
+    def __init__(self, c_x, c_g):
+        super().__init__()
+        c_mid = max(c_x // 2, 16)
+        self.wx = nn.Sequential(nn.Conv2d(c_x, c_mid, 1, bias=False), nn.BatchNorm2d(c_mid))
+        self.wg = nn.Sequential(nn.Conv2d(c_g, c_mid, 1, bias=False), nn.BatchNorm2d(c_mid))
+        self.psi = nn.Conv2d(c_mid, 1, 1)
+        nn.init.zeros_(self.psi.weight)
+        nn.init.constant_(self.psi.bias, 3.0)
+
+    def forward(self, x, g):
+        return x * torch.sigmoid(self.psi(F.relu(self.wx(x) + self.wg(g))))
+
+
 class ResNetUNet(nn.Module):
-    def __init__(self, arch, pretrained, num_classes, decoder=DECODER_CHANNELS, half_head=False, prior_ch=0):
+    def __init__(self, arch, pretrained, num_classes, decoder=DECODER_CHANNELS, half_head=False, prior_ch=0, attn=False):
         super().__init__()
         self.half_head = half_head
         net = getattr(torchvision.models, arch)(weights="IMAGENET1K_V1" if pretrained else None)
@@ -97,9 +120,12 @@ class ResNetUNet(nn.Module):
 
         skips = ENCODER_CHANNELS[arch][::-1]
         self.decoders = nn.ModuleList()
+        self.gates = nn.ModuleList() if attn else None  # 沒有 attn 時不建立,state_dict 與原本相同
         c_in = skips[0]
         for c_skip, c_out in zip(skips[1:], decoder):
             self.decoders.append(DoubleConv(c_in + c_skip, c_out, c_out, bias=False))
+            if attn:
+                self.gates.append(AttentionGate(c_skip, c_in))
             c_in = c_out
         if half_head:
             self.head = nn.Conv2d(c_in, num_classes, 1)
@@ -120,9 +146,11 @@ class ResNetUNet(nn.Module):
             x = layer(x)
             features.append(x)
         x = features.pop()
-        for decoder in self.decoders:
+        for i, decoder in enumerate(self.decoders):
             skip = features.pop()
             x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+            if self.gates is not None:
+                skip = self.gates[i](skip, x)
             x = decoder(torch.cat([x, skip], dim=1))
         if self.half_head:
             return F.interpolate(self.head(x), size=size, mode="bilinear", align_corners=False)
@@ -148,7 +176,7 @@ def build_model(config):
     if config["arch"].startswith("smp_"):
         return SmpUNet(config["arch"][4:], config["pretrained"], len(NAMES) + 1)
     return ResNetUNet(config["arch"], config["pretrained"], len(NAMES) + 1 + (1 if config.get("heat") else 0), config.get("decoder", DECODER_CHANNELS),
-                      config.get("half_head", False), prior_ch=PRIOR_CH if config.get("prior") else 0)
+                      config.get("half_head", False), prior_ch=PRIOR_CH if config.get("prior") else 0, attn=config.get("attn", False))
 
 
 MF_IDX = next(c for c, n in NAMES.items() if n == "mf") + 1
@@ -311,6 +339,12 @@ def train(name, config, fold, epochs, base_dir=BASE_DIR, weights_dir=None, seed=
     val_samples = load_samples(fold_paths(fold, "val", base_dir))
 
     model = build_model(config).to(DEVICE)
+    if config.get("init"):  # 2026-12-02: 自監督預訓練的初始權重(形狀不合的輸出卷積保留隨機初始化)
+        init = torch.load(ROOT / config["init"], map_location=DEVICE)["model_state_dict"]
+        own = model.state_dict()
+        init = {k: v for k, v in init.items() if k in own and own[k].shape == v.shape}
+        model.load_state_dict(init, strict=False)
+        print(f"[{name} fold{fold}] 載入 {config['init']}: {len(init)} / {len(own)} 個張量", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"], weight_decay=UNET_ARGS["weight_decay"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
     use_amp = DEVICE == "cuda"

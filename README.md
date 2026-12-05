@@ -127,6 +127,19 @@ current split with three to five seeds and lcc (`stage2/kfold_pano.py --unet-con
   All three match ResNet34 on ROIs where the foramen is visible and differ only where it is not, which points to the image,
   not the architecture, as the limit (`stage2/kfold_unet_variants.py` configurations `mit_b2_aug`, `r34_imagenet_aug_tooth`,
   `r34_imagenet_aug_heat`; `stage2/tooth_prior.py`, `stage2/arch_prior_eval.py`).
+- Three more training-side changes failed the same criterion (2–3 Dec 2026):
+  - attention gates on the four skip connections (Attention U-Net, 0.13 M extra parameters, initialized to match
+    ResNet34 exactly): +0.36 points (95% CI −1.72 to +2.44); test −1.46 points (−4.44 to +1.45);
+  - self-supervised pretraining by masked reconstruction (60% of 32×32 patches, 400 epochs) on 1,018 unlabeled ROIs
+    from radiographs unrelated to any labeled image, then the usual fine-tuning: +0.36 points (−1.96 to +2.48), but the
+    test hit rate fell by 3.65 points (−6.82 to −0.76), all in ROIs where the foramen is not visible;
+  - nnU-Net v2 (2D, ResEnc-M plan, 100 epochs, default inference with mirroring) trained on our five folds: +0.18 points
+    (−2.19 to +2.60); test −5.11 points (−9.23 to −0.76), again all in the not-visible ROIs, where six had no output.
+
+  The nnU-Net baseline was run to check that our recipe (ResNet34, ImageNet weights, strong augmentation, largest
+  component) misses nothing a self-configuring framework would find; it matches on visible foramina and is worse
+  elsewhere (`stage2/kfold_unet_variants.py` configurations `r34_imagenet_aug_attn`, `r34_imagenet_aug_ssl`;
+  `stage2/ssl_pretrain.py`, `stage2/nnunet_run.py`).
 - CLAHE does not beat the light unsharp mask.
 
 ![CLAHE minus unsharp mask, with confidence intervals](docs/figures/preprocessing.svg)
@@ -312,7 +325,19 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
   (`hardware/timeloop_check.py`, `hardware/timeloop_followup.py`, `hardware/tiling_v2_check.py`).
 - Accuracy, as cross-validation hit rate against a pre-set margin of about 1 point: 4-bit activations fail; 2:4 sparsity
   works once the 32→3 output layer stays dense, and stacks with INT8 over five seeds (`hardware/qat_int4.py`,
-  `hardware/sparse24.py`). The accelerator candidate is INT8 with 2:4 sparsity on 45 of 47 convolutions.
+  `hardware/sparse24.py`). The same holds for the deployed slim decoder (five seeds, paired against its dense INT8 QAT
+  model, criterion set before training: hit rate ≥ −1 point and mf Dice ≥ −0.01): 2:4 + INT8 changes the cross-validation
+  hit rate by +0.89 points (95% CI +0.24 to +1.58) and 1:4 + INT8 by +0.29 (−0.50 to +1.06), with mf Dice within 0.003;
+  1:4 lowers canal Dice by 0.005 (p = 0.003), which is outside the criterion (`hardware/qat_fx.py`, `hardware/nm_followup.py`,
+  `hardware/slim_eval.py`).
+- Hardware cost under the accuracy table (`hardware/hw_candidates.py`; energy relative to the full-decoder cascade in INT8):
+  single models are cheapest (0.10–0.39) but lose 2.6–3.5 test points, so the cascade stays. The slim cascade with INT8 1:4
+  uses 0.30 of the energy and 19.2 ms per ROI at 12.8 GB/s (2:4: 0.40, 26.9 ms); at 4 GB/s even the dense slim cascade
+  (68 ms) beats the full-decoder cascade with 1:4 (93 ms), because the full decoder is bandwidth-bound there. **The accelerator
+  candidate is the slim cascade with INT8 1:4 sparsity** (since 2 Dec 2026; 2:4 is the conservative fallback).
+- On-chip input bandwidth: if the input buffer can only be read at the dense width, 2:4 gives 1.08× instead of 1.68×;
+  doubling the read width recovers all of it, and 1:4 needs four times the width, so the input buffer is banked 4/N
+  ways (`hardware/accel_onchip_bw.py`).
 - Two other compression routes were checked on the slim decoder and not taken (5 Dec 2026). Low-rank factorization
   (SVD of each convolution, five folds) keeps 0.87 of the MACs at 95% of the weight energy, and at the same compression
   its weight error is larger than N:M sparsity's (0.47 vs 0.35 at one half, 0.67 vs 0.59 at one quarter;
@@ -341,6 +366,7 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `analysis/pano_visibility.py`, `analysis/pano_uncertainty.py`, `analysis/uncertainty_ci.py` | Visibility-stratified results; model disagreement as an uncertainty score, with confidence intervals |
 | `analysis/lit_compare.py`, `analysis/conformal_refer.py` | Risk–coverage area and comparison with exclusion-based studies; referral thresholds calibrated with conformal risk control |
 | `stage2/tooth_prior.py`, `stage2/arch_prior_eval.py` | Stage-1 tooth masks drawn back onto the ROIs as extra inputs; evaluation of the hybrid-encoder, tooth-input and heatmap variants (none adopted) |
+| `stage2/ssl_pretrain.py`, `stage2/nnunet_run.py` | Masked-reconstruction pretraining on unlabeled ROIs; nnU-Net v2 baseline on our folds (neither adopted) |
 | `stage2/quality_errors.py`, `stage2/quality_methods.py`, `stage2/quality_train_eval.py`, `stage2/quality_gate.py`, `stage2/visible_headroom.py` | Error analysis by image quality; inference- and training-side fixes, a visibility classifier and a classical detector (none adopted) |
 | `stage1/stage1_eval.py`, `stage1/stage1_failures.py`, `analysis/e2e_eval.py`, `analysis/e2e_seeds.py` | Stage-1 validation and the end-to-end comparison with manual ROIs |
 | `position/mf_position.py`, `position/mf_position_eval.py`, `position/position_server.py` | Tooth-position rule, its evaluation, and a browser labeling tool (also for abnormal-dentition and blind relabeling) |
@@ -364,6 +390,8 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `hardware/accel_deploy.py`, `hardware/skip_traffic.py` | The accelerator model on the deployed configuration, with skip and residual feature maps tracked per layer |
 | `hardware/timeloop_check.py`, `hardware/timeloop_followup.py`, `hardware/tiling_v2_check.py` | Cross-check of the accelerator model against Timeloop and Sparseloop (dense, full-speed and 2:4), and of the corrected tiling |
 | `hardware/qat_fx.py`, `hardware/qat_int4.py`, `hardware/sparse24.py`, `hardware/sparse_int8_verify.py`, `hardware/fx_diag.py`, `hardware/fx_seeds.py` | Quantization-aware training (INT8, 4-bit), 2:4 sparsity, integer and fixed-point verification |
+| `hardware/nm_sensitivity.py`, `hardware/nm_followup.py`, `hardware/slim_eval.py` | N:M (2:4, 1:4) pruning, fine-tuning and INT8 QAT, also for the slim decoder; its paired five-seed evaluation |
+| `hardware/hw_candidates.py`, `hardware/accel_onchip_bw.py` | Hardware cost of architecture × cascade × number format under the accuracy table; on-chip input read width for N:M |
 | `hardware/lowrank_svd.py`, `hardware/zero_tiles.py` | Low-rank factorization and all-zero activation tiles as alternatives to N:M sparsity (neither adopted) |
 | `stage2/unet_tta.py`, `stage2/pseudo_label.py`, `stage2/kfold_pseudo.py` | Flip test-time augmentation and semi-supervised training, neither adopted |
 | `analysis/unlabeled_pool.py`, `analysis/unlabeled_predict.py`, `analysis/unlabeled_shift.py` | Distribution check on unlabeled ROIs |

@@ -31,6 +31,12 @@ warnings.filterwarnings("ignore")
 #   驗證集 Dice 最佳的 epoch,不碰測試集);tq_qat_fx: tq_qat 的整數模型改用定點算術模擬(--mult-bits 位元乘數、--acc-bits 位元累加器飽和)。
 #   遮罩存到 compare_results/int8_pano/masks/{cv,test}/<變體>[_s<種子>]/fold<k>/;tq_qat_fx 只跑測試集。
 OUT = ROOT / "compare_results" / "int8_pano"
+# 2026-12-01 瘦身解碼器的稀疏 + QAT(run_slim_sparse.sh): 環境變數 DENTAL_UNET_TAG 換 U-Net 設定,輸出改到 int8_pano__<設定>
+#   (DENTAL_INT8_OUT 可另外指定資料夾名,試跑用);沒設時與原本完全相同。
+import os as _os
+if _os.environ.get("DENTAL_UNET_TAG"):
+    UNET_TAG = _os.environ["DENTAL_UNET_TAG"]
+    OUT = ROOT / "compare_results" / _os.environ.get("DENTAL_INT8_OUT", f"int8_pano__{UNET_TAG}")
 PANO = ROOT / "compare_results" / PROJECT
 WEIGHTS = PANO / "weights"
 SIZE = CONFIGS[UNET_TAG]["size"]
@@ -56,6 +62,7 @@ class QNet(nn.Module):
         first.bias.data = -(scale * net.mean.view(1, 3, 1, 1)).sum((1, 2, 3))
         self.conv1, self.bn1, self.relu1 = first, net.stem[1], nn.ReLU()
         self.pool, self.layers, self.decoders, self.head = net.pool, net.layers, net.decoders, net.head
+        self.half_head = getattr(net, "half_head", False)  # 2026-12-01 瘦身解碼器: 輸出頭在 1/2 解析度,之後才放大
         for block in self.modules():
             if isinstance(block, BasicBlock):
                 block.__class__ = QBlock
@@ -71,6 +78,8 @@ class QNet(nn.Module):
         x = skips[4]
         for decoder, skip in zip(self.decoders, (skips[3], skips[2], skips[1], skips[0])):
             x = decoder(torch.cat([F.interpolate(x, scale_factor=2.0, mode="bilinear", align_corners=False), skip], dim=1))
+        if self.half_head:
+            return F.interpolate(self.head(x), scale_factor=2.0, mode="bilinear", align_corners=False)
         return self.head(F.interpolate(x, scale_factor=2.0, mode="bilinear", align_corners=False))
 
 
