@@ -321,7 +321,9 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
   tiling never underestimated DRAM traffic, but it overestimated a layer whose weights nearly fill the SRAM by 82%. The
   corrected tiling is within 0.93–0.99× of Timeloop's minimum traffic on all four layers, also with the array held at full
   speed. For 2:4, weight traffic agrees within 3% and the cycle ratio (0.50) matches on two of three layers; on the third
-  the model rounds 4.5 passes of the array up to 5, as the hardware has to. Energy constants are not checked externally
+  the model rounds 4.5 passes of the array up to 5, as the hardware has to. For 1:4 (6 Dec 2026, same criteria), weight
+  traffic agrees within 6% on all three layers and the cycle ratio (0.25) matches on the two layers whose K/4 fills whole
+  passes of the array; the first layer differs only by the same rounding (2.25 → 3 passes). Energy constants are not checked externally
   (`hardware/timeloop_check.py`, `hardware/timeloop_followup.py`, `hardware/tiling_v2_check.py`).
 - Accuracy, as cross-validation hit rate against a pre-set margin of about 1 point: 4-bit activations fail; 2:4 sparsity
   works once the 32→3 output layer stays dense, and stacks with INT8 over five seeds (`hardware/qat_int4.py`,
@@ -353,6 +355,11 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
   The same spec, unchanged, also holds on the accelerator candidate (slim decoder, INT8 1:4): against the 1:4 integer
   model over five seeds, CV hit +0.11 points (95% CI −0.14 to +0.36) and CV mf Dice −0.0003 (CI −0.0015 to +0.0009),
   with the pre-set criterion from the first check (`DENTAL_UNET_TAG=r34_imagenet_aug_slimhalf`, `--kind nm14`).
+- The accelerator path in the full pipeline (6 Dec 2026): with stage 2 replaced by the slim 1:4 INT8 model in RTL fixed
+  point and everything else as deployed, five seeds paired with the deployed CPU version on the test set changed tooth
+  position by +0.19 points (95% CI −0.99 to +1.52), the referral rate by −0.3 points (37.6% vs 37.9%) and the foramen hit
+  rate by +1.0 point (−0.6 to +2.8), within the pre-set limits (−1, ±1, −1 points); silent errors were 7.3% vs 7.2%
+  (`deployment/deploy_pipeline.py --score --accel nm14_rtl`).
 
 <sub>[↑ Contents](#contents)</sub>
 

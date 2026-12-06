@@ -105,6 +105,42 @@ class TorchUNet:
         return {cls: pred == c + 1 for c, cls in NAMES.items()}
 
 
+class AccelUNet:
+    # 2026-12-06 --accel: 加速器路線的權重(瘦身解碼器 + INT8 QAT,1:4 或 dense)以 PyTorch fbgemm 整數模型在 CPU 上跑,
+    #   *_rtl 再換成 11/11 的 RTL 定點規格(fx_seeds.to_rtl,和 run_fx_slim.sh 相同)。只用來評分(準確度),不計時;
+    #   前處理、放大回 ROI、快速 argmax 和 Int8UNet 相同。
+    def __init__(self, model, size):
+        self.model, self.size = model, size
+
+    def __call__(self, gray):
+        h, w = gray.shape
+        with torch.inference_mode():
+            logits = self.model(torch.from_numpy(unet_input(gray, self.size))).float()
+        up = torch.nn.functional.interpolate(logits, size=(h, w), mode="bilinear", align_corners=False)
+        if FAST_ARGMAX:
+            l0, l1, l2 = up[0].numpy()
+            return {NAMES[0]: (l1 > l0) & (l1 >= l2), NAMES[1]: (l2 > l0) & (l2 > l1)}
+        pred = up.argmax(1)[0].numpy()
+        return {cls: pred == c + 1 for c, cls in NAMES.items()}
+
+
+ACCEL = None  # 2026-12-06 --accel: nm14_rtl / nm14_int / dense_rtl(加速器路線的評分);None = 正式部署版本(OpenVINO INT8)
+ACCEL_TAG = "r34_imagenet_aug_slimhalf"
+
+
+def load_accel(seed, folds):
+    # qat_fx 在 import 時讀 DENTAL_UNET_TAG 決定權重資料夾(int8_pano__r34_imagenet_aug_slimhalf),所以先設環境變數再 import
+    os.environ["DENTAL_UNET_TAG"] = ACCEL_TAG
+    torch.backends.quantized.engine = "fbgemm"
+    import hardware.fx_seeds as fx_seeds
+    kind, variant = ACCEL.split("_")
+    models = []
+    for k in folds:
+        q = fx_seeds.load(seed, k, kind)
+        models.append(AccelUNet(fx_seeds.to_rtl(q) if variant == "rtl" else q, CONFIGS[ACCEL_TAG]["size"]))
+    return models
+
+
 THROTTLE_OFF = False  # 2026-11-16: main() 預設呼叫 no_throttle.disable()(--allow-throttle 可關)
 DEVICE = "cpu"  # 2026-11-15 --device: cpu = OpenVINO(正式部署版本);cuda = 三個模型都用 PyTorch 在 NVIDIA GPU 上跑
 
@@ -333,6 +369,8 @@ def load_models(seed, threads, precision="int8", tag=None, folds=range(5)):
     # 2026-11-13: --precision fp32 = 同一組權重直接轉 OpenVINO FP32(同 int8_seeds 的 ov_fp32 對照),用來在同一台機器比 INT8 快多少
     tag = tag or UNET_WEIGHTS or UNET_TAG
     size = CONFIGS[tag]["size"]
+    if ACCEL:
+        return load_accel(seed, folds)
     if DEVICE == "cuda":
         from stage2.kfold_pano import PROJECT
         if tag != UNET_TAG or precision not in ("fp32", "fp16"):
@@ -691,9 +729,11 @@ def main():
     # 2026-11-16(使用者同意): 在背景視窗跑久了 Windows 會把行程節能排程(EcoQoS),第一階段慢約 1.5 倍;預設一開始就關掉節流
     parser.add_argument("--omen-mode", choices=["eco", "balanced", "performance", "unknown"],
                         help="計時: OMEN Gaming Hub 當時的模式(程式讀不到,手動填;記進 summary.md 與 timing_env_log.csv,2026-11-17)")
+    parser.add_argument("--accel", choices=["nm14_rtl", "nm14_int", "dense_rtl"],
+                        help="評分: 第二階段改用加速器路線的瘦身 + INT8 QAT 整數模型(1:4 或 dense;_rtl = 11/11 RTL 定點規格),PyTorch CPU;2026-12-06")
     parser.add_argument("--allow-throttle", action="store_true", help="不要關掉 Windows 的 power throttling(2026-11-16 以前的行為;背景執行時第一階段會慢約 1.5 倍)")
     args = parser.parse_args()
-    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE
+    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE, ACCEL
     # 2026-11-17: 只有 --time 才寫 timing_env_log.csv(評分不算計時);OMEN 模式由 --omen-mode 傳給 timing_env
     if args.omen_mode:
         os.environ["OMEN_MODE"] = args.omen_mode
@@ -725,6 +765,9 @@ def main():
         args.unet_tag = UNET_TAG if DEVICE == "cuda" else DEPLOY_UNET_TAG
     UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ = args.unet_tag, args.teeth_imgsz, args.t32_imgsz
     CASCADE_OUT = args.cascade_out
+    ACCEL = args.accel
+    if ACCEL and (DEVICE != "cpu" or args.time or args.first_tag or args.unet_tag != ACCEL_TAG):
+        raise SystemExit("--accel 只用在 CPU 評分(--score),第二階段是瘦身解碼器,不能和 --first-tag 合用")
     TEETH_OV = args.teeth_ov
     if args.fast_masks:
         import deployment.fast_masks

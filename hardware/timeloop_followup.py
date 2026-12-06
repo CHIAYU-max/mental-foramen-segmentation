@@ -13,7 +13,9 @@
           skipping of Inputs on Weights at the GlobalBuffer and at the register.
         P1: Timeloop's weight DRAM bytes (values + metadata) within +-10% of L2.5's weights x 0.5 x 10 / 8.
         P2: Timeloop cycles 2:4 / dense within +-10% of L2.5's ceil(ceil(K/2)/64) / ceil(K/64).
-usage: python -m hardware.timeloop_followup s1 [--search N] [--layers ...] | p
+usage: python timeloop_followup.py s1 [--search N] [--layers ...] | p [--nm 2|4]
+2026-12-06 --nm 4: the same P1 / P2 for 1:4 (density 0.25, 2-bit coordinates; L2.5 weights x 0.25 x 10 / 8,
+        ratio ceil(ceil(K/4)/64) / ceil(K/64)); yaml tag ws14, output followup_p14.md (criteria in EXPERIMENTS.md 2026-12-06).
 outputs: compare_results/roofline/timeloop_check/<layer>_{wsmap,ws2,ws24}/ and followup_{s1,p}.md
 """
 import argparse
@@ -63,6 +65,9 @@ def ws2_yaml(l):
     return s
 
 
+NM = 2  # 2026-12-06 --nm: 2 = 2:4(11/22),4 = 1:4
+
+
 def ws24_yaml(l, nd, ng):
     s = ws2_yaml(l)
     md = "    metadata_storage_width: 8\n    metadata_datawidth: 2\n    metadata_block_size: 4\n"
@@ -70,7 +75,7 @@ def ws24_yaml(l, nd, ng):
     s = sub(s, "  - name: GlobalBuffer\n    sizeKB: 1024\n",
             "  - name: GlobalBuffer\n    sizeKB: 1024\n" + md + "    metadata_storage_depth: 1048576\n" + flags)
     s = sub(s, "    technology: DRAM\n", "    technology: DRAM\n" + md + flags)
-    s = sub(s, "  Hstride: 1\n", "  Hstride: 1\n  densities:\n    Weights:\n      distribution: fixed-structured\n      density: 0.5\n")
+    s = sub(s, "  Hstride: 1\n", "  Hstride: 1\n  densities:\n    Weights:\n      distribution: fixed-structured\n      density: " + str(1 / NM) + "\n")
 
     def fmt(n):
         ranks = "".join("        - format: UOP\n" for _ in range(n - 1))
@@ -126,8 +131,8 @@ def s1(args):
 
 def p(args):
     slim = {l["name"]: l for l in load_layers("stage2_unet_r34_slimhalf")}
-    lines = ["# Follow-up P1 / P2: 2:4 with Sparseloop (fixed WS mapping, register holds weight + input)", "",
-             "| layer | dense cycles | 2:4 cycles | TL ratio | L2.5 ratio | P2 | TL weight DRAM B (values + metadata) | L2.5 2:4 weight B | TL / L2.5 | P1 | UOP ranks DRAM / GLB | TL inputs / outputs DRAM B (2:4) |",
+    lines = [f"# Follow-up P1 / P2: {'2:4' if NM == 2 else '1:4'} with Sparseloop (fixed WS mapping, register holds weight + input)", "",
+             f"| layer | dense cycles | {'2:4' if NM == 2 else '1:4'} cycles | TL ratio | L2.5 ratio | P2 | TL weight DRAM B (values + metadata) | L2.5 {'2:4' if NM == 2 else '1:4'} weight B | TL / L2.5 | P1 | UOP ranks DRAM / GLB | TL inputs / outputs DRAM B ({'2:4' if NM == 2 else '1:4'}) |",
              "| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- | --- |"]
     for name in args.layers:
         l = slim[name]
@@ -137,7 +142,7 @@ def p(args):
         found = None
         for nd in range(1, 9):
             for ng in range(1, 9):
-                rc, out, st = run_yaml(name, "ws24", ws24_yaml(l, nd, ng), "timeloop-model")
+                rc, out, st = run_yaml(name, "ws24" if NM == 2 else "ws14", ws24_yaml(l, nd, ng), "timeloop-model")
                 if rc == 0:
                     found = (nd, ng)
                     break
@@ -148,16 +153,16 @@ def p(args):
         cyc, dram, _ = t.parse(stats)
         wb, wdata, wmeta = weight_dram_bytes(stats)
         k = l["K"]
-        l25_ratio = math.ceil(math.ceil(k / 2) / t.ARRAY) / math.ceil(k / t.ARRAY)
+        l25_ratio = math.ceil(math.ceil(k / NM) / t.ARRAY) / math.ceil(k / t.ARRAY)
         tl_ratio = cyc / dense_cyc
         p2 = "pass" if abs(tl_ratio / l25_ratio - 1) <= 0.1 else "FAIL"
-        l25_w = l["weights"] * 0.5 * 10 / 8
+        l25_w = l["weights"] / NM * 10 / 8
         p1 = "pass" if abs(wb / l25_w - 1) <= 0.1 else "FAIL"
         io = f"{actual(stats, 'Inputs', 'reads'):,} / {actual(stats, 'Outputs', 'updates'):,}"
         lines.append(f"| `{name}` | {dense_cyc:,} | {cyc:,} | {tl_ratio:.3f} | {l25_ratio:.3f} | {p2} | {wb:,.0f} ({wdata:,} + {wmeta:,.0f}) | "
                      f"{l25_w:,.0f} | {wb / l25_w:.3f} | {p1} | {found[0] - 1} / {found[1] - 1} | {io} |")
         print(lines[-1], flush=True)
-    (t.OUT / "followup_p.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (t.OUT / ("followup_p.md" if NM == 2 else f"followup_p{NM}.md".replace("p4", "p14"))).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 
@@ -166,7 +171,10 @@ def main():
     ap.add_argument("what", choices=["s1", "p"])
     ap.add_argument("--search", type=int, default=30000)
     ap.add_argument("--layers", nargs="+", default=LAYERS)
+    ap.add_argument("--nm", type=int, choices=[2, 4], default=2)
     args = ap.parse_args()
+    global NM
+    NM = args.nm
     s1(args) if args.what == "s1" else p(args)
 
 
