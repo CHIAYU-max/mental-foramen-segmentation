@@ -85,9 +85,10 @@ class Int8UNet:
 class TorchUNet:
     # 2026-11-15 --device cuda: 同一組權重(與 INT8 版同一個種子)以 PyTorch 在 GPU 上跑,FP32 或 FP16(--precision);
     #   放大回 ROI 與快速 argmax 也在 GPU 上做,最後才搬回 CPU(.cpu() 同步,計時包含 GPU 實際運算時間)
-    def __init__(self, weights, size, half):
+    def __init__(self, weights, size, half, tag=UNET_TAG):
+        # 2026-12-06: tag 可以是瘦身解碼器(DEPLOY_UNET_TAG),GPU 版也能用正式部署的第二階段
         from stage2.kfold_unet_variants import build_model
-        net = build_model({**CONFIGS[UNET_TAG], "pretrained": False})
+        net = build_model({**CONFIGS[tag], "pretrained": False})
         net.load_state_dict(torch.load(weights, map_location="cpu")["model_state_dict"])
         self.net, self.half, self.size = net.eval().cuda(), half, size
         if half:
@@ -190,7 +191,13 @@ FIRST, FIRST_TAG, PRE = None, None, None  # --first-tag / --pre
 FLIP_FLAG = False  # --flip-flag
 # 2026-11-18 --gap-flag(預設 0 = 關;建議值 1.8): 牙距旗標(gap_flag.py,使用者提議)。該象限相鄰牙中心水平距離 / 平均,一端是 x3–x6 的最大值 ≥ 門檻就轉介。
 #   測試集(score_slimhalf 上): 靜默錯誤 4.4% → 2.9%、轉介 +3.5 點,但事先定的判準差 0.2 側沒過 → 只留選項,使用者 11/18 未決定採用。
+#   2026-12-06 使用者決定採用: 命令列預設改成 1.8(--gap-flag 0 = 關);import 本模組的分析程式仍是 0,和以前的結果可比。
 GAP_FLAG = 0.0
+DEPLOY_GAP_FLAG = 1.8
+# 2026-12-06 --root-flag(預設關): 牙根數錨點旗標(root_count.py,g 0.03,只看牙根)。現行 FDI 序從第 4 顆起第一顆兩根的牙不是 x6 就轉介。
+#   採用與否照 EXPERIMENTS.md「2026-12-06 部署選項的測試集驗證」事先定的判準。
+ROOT_FLAG = False
+ROOT_G = 0.03
 # 2026-11-18 --rule: 牙位規則。使用者決定換成中線規則(position_reports.py midline: 中線 18 對現行 4,p 0.004);
 #   測試集的中線規則標準答案要等盲標(11/28),在那之前命令列預設仍是 center,評分用 --rule midline 另存一份。
 RULE = "center"
@@ -263,6 +270,17 @@ def gap_flag(lower, q):
     return int(bool(near) and max(near) >= GAP_FLAG)
 
 
+def root_flag(lower, q):
+    # 與 root_count.side + anchor(g 0.03, 只看牙根)相同,輪廓用即時的 contour(平移不影響)
+    from position.root_count import anchor, root_profile
+    prof = {}
+    for t in lower:
+        f = t.get("fdi_id", "")
+        if t.get("quadrant") == q and len(f) == 2 and f[0] == str(q) and f[1] not in prof:
+            prof[f[1]] = root_profile(np.round(contour(t)).astype(int).tolist())
+    return int(anchor([(k, prof[k]) for k in sorted(prof, key=int)], ROOT_G) != "6")
+
+
 def stage1(img, teeth, model32, clock):
     # 回傳 (lower, rois{side: box}, sides{quadrant: (lines, flag_fdi, flag_side, notes)})
     _, lower = clock("stage1", process_and_separate_jaws, img, teeth)
@@ -292,6 +310,8 @@ def stage1(img, teeth, model32, clock):
         sides[q] = (lines, flag_fdi, flag_side, st)
         if GAP_FLAG:
             sides.setdefault("gap", {})[q] = clock("flags", gap_flag, lower, q)
+        if ROOT_FLAG:
+            sides.setdefault("root", {})[q] = clock("flags", root_flag, lower, q)
     if FLIP_FLAG:
         # 2026-11-14 --flip-flag: 全景片水平翻轉再跑一次第一階段,side_rows 用它的參考線再判一次牙位,兩次不同就轉介(stage1_flag_robust.py 的 flipP)
         def flip():
@@ -338,10 +358,11 @@ def side_rows(img, rois, sides, models, clock):
                 return int(not lf or judge(poly, lf) != pos)
             flag_flip = clock("position", flipped)
         flag_gap = sides.get("gap", {}).get(q, 0)
+        flag_root = sides.get("root", {}).get(q, 0)
         rows[q] = {"side": side, "quadrant": q, "models_run": n, "mf_found": int(pred["mf"].any()), "pred": pos,
                    "flag_fdi": flag_fdi, "flag_side": flag_side, "flag_flip": flag_flip, "margin": margin,
-                   "flag_margin": int(margin != "" and margin < MARGIN_REFER), "flag_gap": flag_gap,
-                   "refer": int(pos == "" or flag_fdi or flag_side or flag_flip or flag_gap or (margin != "" and margin < MARGIN_REFER)),
+                   "flag_margin": int(margin != "" and margin < MARGIN_REFER), "flag_gap": flag_gap, "flag_root": flag_root,
+                   "refer": int(pos == "" or flag_fdi or flag_side or flag_flip or flag_gap or flag_root or (margin != "" and margin < MARGIN_REFER)),
                    **{f"x{k}": st[k] for k in "456"}}
         masks[q] = ((x1, y1, x2, y2), pred)
     return rows, masks
@@ -373,14 +394,14 @@ def load_models(seed, threads, precision="int8", tag=None, folds=range(5)):
         return load_accel(seed, folds)
     if DEVICE == "cuda":
         from stage2.kfold_pano import PROJECT
-        if tag != UNET_TAG or precision not in ("fp32", "fp16"):
-            raise SystemExit("--device cuda 只支援主模型(r34_imagenet_aug)與 --precision fp32 / fp16")
+        if tag not in (UNET_TAG, DEPLOY_UNET_TAG) or precision not in ("fp32", "fp16"):
+            raise SystemExit("--device cuda 只支援主模型(r34_imagenet_aug)、瘦身解碼器(r34_imagenet_aug_slimhalf)與 --precision fp32 / fp16")
         suffix = f"_s{seed}" if seed else ""
         def path(k):
             # 主結果種子 1–4 的原始 FP32 權重已刪,只剩 11/10 重訓的 <PROJECT>_rt(和 CPU 的 INT8 模型不是同一組權重;種子 0 相同)
             p = ROOT / "compare_results" / PROJECT / "weights" / f"{tag}{suffix}_fold{k}.pth"
             return p if p.exists() else ROOT / "compare_results" / f"{PROJECT}_rt" / "weights" / p.name
-        return [TorchUNet(path(k), size, precision == "fp16") for k in folds]
+        return [TorchUNet(path(k), size, precision == "fp16", tag) for k in folds]
     if precision == "int8" and tag == UNET_TAG:
         return [Int8UNet(INT8 / f"s{seed}_fold{k}_int8.xml", threads) for k in range(5)]
     import openvino as ov
@@ -417,7 +438,7 @@ OVERLAYS = {"ded574b5-45a0-4f42-8737-46345c09c238": "最佳效能", "961cc777-25
 def environment():
     # 2026-11-14(使用者同意): 計時前記錄電源狀態、電量、電源模式與當下的 CPU 使用率;11/14 下午曾在電池供電時量到每張 3.8 s(正常約 0.9 s)
     # 2026-11-17: 改用 timing_env.snapshot(),另外記可用記憶體、分頁檔用量與 OMEN 模式(--omen-mode)
-    import deployment.timing_env
+    import deployment.timing_env as timing_env
     return timing_env.snapshot()
 
 
@@ -455,7 +476,7 @@ def run_time(args, out):
     write(out / "timing.csv", rows)
     write(out / "per_side.csv", sides_out)
     import openvino as ov
-    import deployment.timing_env
+    import deployment.timing_env as timing_env
     end = environment()
     try:
         grow = int(end["pagefile_mb"]) - int(env["pagefile_mb"])
@@ -518,7 +539,7 @@ def run_score(args, out):
                     if (pano, q) in alias_of:
                         r = srows.get(q) or {"side": "", "quadrant": q, "models_run": 0, "mf_found": 0, "pred": "",
                                              "flag_fdi": sides[q][1], "flag_side": sides[q][2], "flag_flip": 0, "margin": "", "flag_margin": 0,
-                                             "flag_gap": sides.get("gap", {}).get(q, 0), "refer": 1}
+                                             "flag_gap": sides.get("gap", {}).get(q, 0), "flag_root": sides.get("root", {}).get(q, 0), "refer": 1}
                         rows.append({"seed": seed, "pano": pano, "alias": alias_of[(pano, q)], **r})
                 for stem, side, x, y, w, h in rois_gt.get(pano, []):
                     q = QUADRANT[side]
@@ -724,7 +745,9 @@ def main():
     parser.add_argument("--allow-battery", action="store_true", help="計時: 電池供電時也照量(預設拒絕;結果不能和接電源的比較)")
     parser.add_argument("--allow-charging", action="store_true", help="計時: 充電中也照量(預設拒絕;充電中偏慢,結果要註明)")
     parser.add_argument("--flip-flag", action="store_true", help="多跑一次水平翻轉的第一階段,兩次的牙位不同就轉介(預設關;第一階段時間約 2 倍)")
-    parser.add_argument("--gap-flag", type=float, default=0.0, help="牙距旗標門檻(相鄰牙中心距 / 平均;建議 1.8);0 = 關(預設,11/18 判準未過,只留選項)")
+    parser.add_argument("--gap-flag", type=float, default=DEPLOY_GAP_FLAG,
+                        help="牙距旗標門檻(相鄰牙中心距 / 平均);預設 1.8(2026-12-06 使用者決定採用),0 = 關(12/6 以前的正式部署版本)")
+    parser.add_argument("--root-flag", action="store_true", help="牙根數錨點旗標(root_count.py,g 0.03;預設關,2026-12-06)")
     parser.add_argument("--baseline", help="評分: 另一次部署評分的資料夾名稱(compare_results/deploy_eval/ 底下),逐項配對比較")
     # 2026-11-16(使用者同意): 在背景視窗跑久了 Windows 會把行程節能排程(EcoQoS),第一階段慢約 1.5 倍;預設一開始就關掉節流
     parser.add_argument("--omen-mode", choices=["eco", "balanced", "performance", "unknown"],
@@ -733,17 +756,17 @@ def main():
                         help="評分: 第二階段改用加速器路線的瘦身 + INT8 QAT 整數模型(1:4 或 dense;_rtl = 11/11 RTL 定點規格),PyTorch CPU;2026-12-06")
     parser.add_argument("--allow-throttle", action="store_true", help="不要關掉 Windows 的 power throttling(2026-11-16 以前的行為;背景執行時第一階段會慢約 1.5 倍)")
     args = parser.parse_args()
-    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE, ACCEL
+    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE, ACCEL, ROOT_FLAG
     # 2026-11-17: 只有 --time 才寫 timing_env_log.csv(評分不算計時);OMEN 模式由 --omen-mode 傳給 timing_env
     if args.omen_mode:
         os.environ["OMEN_MODE"] = args.omen_mode
     if not args.time:
         os.environ.setdefault("TIMING_ENV_LOG", "0")
     if not args.allow_throttle:
-        import deployment.no_throttle
+        import deployment.no_throttle as no_throttle
         THROTTLE_OFF = no_throttle.disable()
     elif args.time:
-        import deployment.timing_env
+        import deployment.timing_env as timing_env
         timing_env.begin()
     DEVICE = args.device
     if DEVICE == "cuda":
@@ -759,10 +782,10 @@ def main():
     if args.margin_refer is None:
         args.margin_refer = MID_MARGIN if RULE == "midline" else 0.138
     FLIP_FLAG, MARGIN_REFER = args.flip_flag, args.margin_refer
-    GAP_FLAG = args.gap_flag
+    GAP_FLAG, ROOT_FLAG = args.gap_flag, args.root_flag
     FIRST_TAG, PRE = args.first_tag, args.pre
-    if args.unet_tag is None:  # 2026-11-18: 正式部署版本 = 瘦身解碼器;GPU 版還沒有瘦身解碼器,維持主模型
-        args.unet_tag = UNET_TAG if DEVICE == "cuda" else DEPLOY_UNET_TAG
+    if args.unet_tag is None:  # 2026-11-18: 正式部署版本 = 瘦身解碼器;2026-12-07 起 GPU 版也是(score_gpu_slim_fp16 判準通過、time12 中位數 182 → 172 ms)
+        args.unet_tag = DEPLOY_UNET_TAG
     UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ = args.unet_tag, args.teeth_imgsz, args.t32_imgsz
     CASCADE_OUT = args.cascade_out
     ACCEL = args.accel
@@ -770,7 +793,7 @@ def main():
         raise SystemExit("--accel 只用在 CPU 評分(--score),第二階段是瘦身解碼器,不能和 --first-tag 合用")
     TEETH_OV = args.teeth_ov
     if args.fast_masks:
-        import deployment.fast_masks
+        import deployment.fast_masks as fast_masks
         fast_masks.install(contours=args.fast_contours)
     if args.yolo is None:
         args.yolo = "ov_fp32" if args.openvino_yolo else "ov_mixed"

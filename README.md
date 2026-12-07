@@ -198,10 +198,14 @@ Tooth position follows Tebo & Telford: which tooth the foramen lies beneath, jud
   two tooth numberings (stage 1 and a 32-class tooth model) disagree on teeth x4–x6, or the side has fewer teeth than the
   other side (`position/fdi_flag.py`, `position/side_count_flag.py`). A third rule refers foramina whose centroid lies within
   0.138 half-widths of a decision boundary; the threshold is the 10th percentile on cross-validation predictions, set before
-  looking at the test set (`position/position_referral.py`, `position/referral_combo.py`).
+  looking at the test set (`position/position_referral.py`, `position/referral_combo.py`). Since 6 Dec 2026 a fourth flag
+  refers a side when the gap between adjacent tooth centres next to x3–x6 is at least 1.8 times the quadrant's mean gap,
+  which catches missing teeth whose space is still open; the threshold is the 99th percentile on normal non-test sides
+  (`position/gap_flag.py`, `deploy_pipeline.py --gap-flag`, on by default).
 - Over all test sides, including abnormal ones, these rules cut silent errors (a wrong answer that is not referred) from
-  27% to 6.4%, at the cost of referring 39% of sides (full decoder; 7.2% and 37.9% with the deployed slim decoder,
-  section 7):
+  27% to 6.4%, at the cost of referring 39% of sides (full decoder, first three rules). With the deployed slim decoder
+  the first three rules give 7.2% silent errors at 37.9% referred, and the gap flag brings that to 5.6% (2.9% with the
+  adjudicated labels) at 41.2% referred (section 7):
 
 ![Share of sides answered correctly, answered wrongly, or referred](docs/figures/system_referral.svg)
 
@@ -214,6 +218,10 @@ Tooth position follows Tebo & Telford: which tooth the foramen lies beneath, jud
   `stage1/stage1_flag_robust.py`, `deployment/deploy_pipeline.py --flip-flag`).
 - Not adopted: correcting the predicted foramen's width or centroid (no systematic bias), and a midline rule between adjacent
   tooth axes, which needs a relabeled test set before it can be compared (`position/position_improve.py`, `position/midline_rule.py`).
+  A root-count anchor flag (the first two-rooted tooth from x4 on should be x6; `position/root_count.py`, designed on
+  non-test sides only) was checked once on the test set with pre-set criteria and not adopted: on top of the 32-class and
+  gap flags it referred no additional abnormal side and 9 more normal ones per run, and replacing the 32-class flag with
+  it raised referral by 5.4 points (`deploy_pipeline.py --root-flag`, `deployment/flag_variants.py`).
 
 <sub>[↑ Contents](#contents)</sub>
 
@@ -230,10 +238,10 @@ against the labels (`--score`) or times it (`--time`). The deployed configuratio
   upsampled; adopted on 18 Nov 2026) in OpenVINO INT8 (NNCF post-training quantization) as a cascade: run two folds,
   take their union if they agree (foramen IoU ≥ 0.5), otherwise run all five and vote; a direct three-class comparison
   replaces `argmax` (bit-identical);
-- the three referral rules of section 6.
+- the four referral rules of section 6 (the gap flag added on 6 Dec 2026).
 
-Five seeds on the test set: tooth position 91.6% (96.5% adjudicated), 37.9% of sides referred, 88.4% of the answered sides
-correct, 7.2% silent errors. The foramen hit rate is about 1 point below the full-precision five-fold ensemble (−1.3,
+Five seeds on the test set: tooth position 91.6% (96.5% adjudicated), 41.2% of sides referred, 90.4% of the answered sides
+correct, 5.6% silent errors (2.9% adjudicated); without the gap flag 37.9%, 88.4% and 7.2%. The foramen hit rate is about 1 point below the full-precision five-fold ensemble (−1.3,
 95% CI −3.1 to +0.2), while tooth position does not change. Against the same pipeline with the full decoder, the slim
 decoder changes tooth position by +1.4 points (95% CI −0.2 to +3.2), the foramen hit rate by −0.3 points and the foramen
 Dice by −0.004 (both CIs include 0), and lowers the canal Dice by 0.010 (95% CI 0.004–0.017); it was adopted for the
@@ -245,8 +253,10 @@ speed below.
   the previous configuration at 649 ms in the same session; the fast contours save 32 ms in stage 1, and the rest of the
   difference is noise in stage 2). The slim decoder had saved 144 ms before that (811 → 667 ms in its own alternating
   session, 1.22× faster; p90 990 → 778 ms). With the full decoder, INT8 makes the
-  U-Net 3.0× faster and the whole pipeline 2.3× faster, and the RTX 4050 takes about 0.2 s (the GPU version is scored the
-  same as the CPU version, except a canal Dice 0.004–0.007 lower; it has no slim-decoder build yet). With the slim decoder
+  U-Net 3.0× faster and the whole pipeline 2.3× faster. The GPU version (PyTorch, U-Net in FP16) also uses the slim
+  decoder since 7 Dec 2026: on the RTX 4050 it takes 172 ms per radiograph against 182 ms with the full decoder (median,
+  four alternating rounds; p90 204 vs 227 ms), and over five seeds its tooth position (+1.2 points), referral (−0.3) and
+  hit rate (+0.7) stay within the pre-set limits. With the slim decoder
   (before the fast contours), 46% of the CPU time is stage 1 and 39% the U-Net, so stage 1 is now the larger share; a
   profile of stage 1 on the server CPU put 117 of its 163 ms in the YOLO model and 46 ms in post-processing, which the
   fast contours cut to 23 ms (`stage1/stage1_profile.py`).
@@ -270,6 +280,11 @@ speed below.
   (seed 0) also removes the weakness (σ = 5 / 10: +10 / +35 points against the current INT8 model) without changing the
   clean hit rate, but is not better than the median filter (+2.9 points, 95% CI −2.2 to +7.9) and has a 0.02 lower foramen
   Dice on clean images, so it was not adopted (`analysis/robust_noiseaug.py`).
+- The same 18 changes on the deployed slim decoder and on the accelerator candidate of section 8 (6 Dec 2026, five seeds,
+  `analysis/robust_deploy.py`): neither drops more than the full decoder under any change (pre-set limit: an extra drop of
+  at least 2 points with the 95% CI below 0), and both are more robust to noise (σ = 10: 47.4% full decoder, 60.1% slim,
+  70.4% slim 1:4 fixed point). The median filter was checked again in the full deployed pipeline and still not made the
+  default: it lowered tooth position by 1.8 points (95% CI −3.8 to −0.2) and the clean hit rate by 1.6 points.
 
 ![Hit rate under synthetic image changes, with and without a median filter](docs/figures/robustness.svg)
 - Measuring latency on a laptop: wall-clock times of the same configuration varied by about ±25% between sessions, while
@@ -382,20 +397,20 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `position/mf_position.py`, `position/mf_position_eval.py`, `position/position_server.py` | Tooth-position rule, its evaluation, and a browser labeling tool (also for abnormal-dentition and blind relabeling) |
 | `position/mf_axis_v2.py` | Comparison of the current tooth-axis lines (each premolar's own root axis, the first molar's two root axes averaged) with the earlier version |
 | `position/position_report.py`, `position/position_seeds.py`, `position/position_reports.py` | Tooth-position report with confidence intervals; five seeds and hardware variants; reports for the relabeling and review tools |
-| `position/fdi_flag.py`, `position/side_count_flag.py`, `position/gap_flag.py`, `position/flag_patterns.py` | Flags for missing teeth or wrong FDI numbering: agreement of two numberings, left/right tooth count, inter-tooth gaps (gaps added nothing); flag patterns |
+| `position/fdi_flag.py`, `position/side_count_flag.py`, `position/gap_flag.py`, `position/flag_patterns.py`, `position/bidir_count.py`, `position/root_count.py`, `position/root_equiv.py` | Flags for missing teeth or wrong FDI numbering: agreement of two numberings, left/right tooth count, inter-tooth gap ratio (adopted 6 Dec 2026), crown-width and root-count anchors for the first molar (not adopted); flag patterns |
 | `position/position_referral.py`, `position/referral_combo.py` | Referral over all sides: disagreement, boundary margin, mirrored-image flag |
 | `position/cascade_position.py`, `position/position_improve.py`, `position/mf_position_sensitivity.py` | Tooth position with the cascade's outputs; centroid and width corrections; sensitivity near the rule's boundaries |
 | `position/midline_rule.py`, `position/midline_teeth32.py`, `position/midline_overlays.py`, `position/midline_review_server.py`, `position/position_rules.py` | Midline rule: exploratory version, label-free checks, and the fixed definition with its boundary-margin threshold |
 | `stage1/stage1_lines_robust.py`, `stage1/lines_breakdown.py`, `stage1/stage1_flag_robust.py`, `stage1/flipflag_compare.py` | Stability of stage-1 tooth-axis lines under image changes; mirrored-image flag |
 | `stage1/stage1_int8.py`, `stage1/stage_imgsz.py`, `stage1/yolo_int8_export.py`, `stage1/stage1_split.py` | INT8 and lower resolution for the tooth models; stage-1 time breakdown |
 | `stage1/teeth32_adapt.py` | Self-training of the 32-class tooth model on unlabeled radiographs |
-| `deployment/deploy_pipeline.py`, `deployment/fast_masks.py`, `deployment/score_from_csv.py` | Deployed pipeline: scoring, timing, CPU (OpenVINO) and GPU (PyTorch) versions |
+| `deployment/deploy_pipeline.py`, `deployment/fast_masks.py`, `deployment/score_from_csv.py`, `deployment/flag_variants.py` | Deployed pipeline: scoring, timing, CPU (OpenVINO) and GPU (PyTorch) versions |
 | `deployment/fast_contours_check.py`, `stage1/stage1_profile.py` | Point-by-point check of the fast tooth contours against the original; stage-1 profile |
 | `deployment/bottleneck.py`, `deployment/unet_call_split.py`, `deployment/unet_int8_bench.py`, `deployment/pipeline_timing.py` | Where accuracy and time are lost; U-Net call breakdown; INT8 against FP32 |
 | `deployment/int8_quant.py`, `deployment/int8_ensemble.py`, `deployment/cascade_infer.py`, `deployment/single_small_lcc.py`, `deployment/distill_ensemble.py` | INT8 quantization, the cascade, a small single model, ensemble distillation |
 | `deployment/unet_perf_count.py`, `deployment/perf_count_layers.py` | OpenVINO per-node CPU profile of the U-Net (fusion check) and its mapping back to layers, MACs and INT8 / FP32 speed |
 | `deployment/no_throttle.py`, `deployment/timing_env.py`, `deployment/cpu_timing/` | Opting out of Windows power throttling; logging memory, page file and power mode around each timing run; sustained-load, core-scheduling and background-throttling benchmarks for laptop latency (PowerShell + Python) |
-| `analysis/policy_pareto.py`, `analysis/robust_stress.py`, `analysis/robust_remedy.py`, `analysis/robust_defense.py`, `analysis/robust_noiseaug.py` | Compute against accuracy; synthetic stress tests, inference-time defenses and noise-augmented retraining |
+| `analysis/policy_pareto.py`, `analysis/robust_stress.py`, `analysis/robust_remedy.py`, `analysis/robust_defense.py`, `analysis/robust_noiseaug.py`, `analysis/robust_deploy.py` | Compute against accuracy; synthetic stress tests, inference-time defenses and noise-augmented retraining |
 | `hardware/roofline_profile.py`, `hardware/roofline_workload.py`, `hardware/accel_model.py`, `hardware/accel_explore.py`, `hardware/accel_lowbit.py` | Rooflines, workload characterization and the analytical accelerator model, including bit width and 2:4 sparsity |
 | `hardware/accel_deploy.py`, `hardware/skip_traffic.py` | The accelerator model on the deployed configuration, with skip and residual feature maps tracked per layer |
 | `hardware/timeloop_check.py`, `hardware/timeloop_followup.py`, `hardware/tiling_v2_check.py` | Cross-check of the accelerator model against Timeloop and Sparseloop (dense, full-speed and 2:4), and of the corrected tiling |
