@@ -73,6 +73,25 @@ def _linux(env):
                    pagefile_mb=round((kb("SwapTotal") - kb("SwapFree")) / 1024))
     except Exception:
         pass
+    # 2026-12-13: Linux(筆電的 Ubuntu Live USB)也記電源、電量、充電與電源模式,deploy_pipeline.py --time 的
+    # 電池 / 充電檢查才有作用(以前在 Linux 上 power 一律是 unknown,檢查直接放行)。伺服器沒有電池時維持 unknown。
+    ps = Path("/sys/class/power_supply")
+    read = lambda p: p.read_text().strip() if p.exists() else ""  # noqa: E731
+    try:
+        mains = [d for d in ps.iterdir() if read(d / "type") == "Mains"]
+        bats = [d for d in ps.iterdir() if read(d / "type") == "Battery"]
+        if mains:
+            env["power"] = "AC" if any(read(d / "online") == "1" for d in mains) else "battery"
+        if bats:
+            env["battery"] = int(read(bats[0] / "capacity") or 0)
+            env["charging"] = int(read(bats[0] / "status") == "Charging")
+    except OSError:
+        pass
+    try:  # power-profiles-daemon(performance / balanced / power-saver);沒有時退回 ACPI platform_profile
+        r = subprocess.run(["powerprofilesctl", "get"], capture_output=True, text=True, timeout=5)
+        env["mode"] = r.stdout.strip() or read(Path("/sys/firmware/acpi/platform_profile"))
+    except Exception:
+        env["mode"] = read(Path("/sys/firmware/acpi/platform_profile"))
 
 
 def snapshot():

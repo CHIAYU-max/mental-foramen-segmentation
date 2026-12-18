@@ -112,8 +112,13 @@ def root_axis(pts, c0=None, v0=None):
     root = pts[(pts - c0) @ v0 > 0]
     if len(root) < 20:
         return None
-    c, v = principal(root)
-    return c, v, elongation(root)
+    # 2026-12-16: 原本 principal(root) 和 elongation(root) 各算一次同樣的平均與共變異數矩陣(逐位元相同);
+    #   改成只算一次,特徵向量仍用 eigh、細長度仍用 eigvalsh,結果和原本完全相同。
+    c = root.mean(axis=0)
+    cov = np.cov((root - c).T)
+    v = np.linalg.eigh(cov)[1][:, -1]
+    lam = np.linalg.eigvalsh(cov)
+    return c, (v if v[1] >= 0 else -v), float(np.sqrt(lam[-1] / max(lam[0], 1e-9)))
 
 
 def reference_lines_v2(lower, quadrant, notes=None):

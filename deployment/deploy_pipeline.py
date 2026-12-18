@@ -22,6 +22,21 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+# 2026-12-11(使用者同意設為預設): torch(Windows 版用 Intel OpenMP)每次運算後執行緒預設空轉約 200 ms,和 OpenVINO 推論搶核心;
+#   設 0 讓它做完就休眠。病人測試集 103 張: 每張 611 → 419 ms(1.46 倍),輸出逐位元相同(EXPERIMENTS.md「2026-12-11 torch 的 OpenMP 忙等」)。
+#   必須在 import torch 之前;外部已設定 KMP_BLOCKTIME 時以外部為準(要重現舊行為設 200)。被別的程式 import 時,若 torch 已先載入就沒有作用。
+os.environ.setdefault("KMP_BLOCKTIME", "0")
+# 2026-12-14(使用者同意,只限 Linux): Linux 版 torch 用 GNU OpenMP(libgomp),KMP_BLOCKTIME 無效;對應的「做完就休眠」是 OMP_WAIT_POLICY=PASSIVE。
+#   筆電 Ubuntu 測試集 103 張: 預設環境 455 → 440 ms(−3.5%,linux2),只跑 P 核關 turbo 765 → 644 ms(−15.8%,linux3);
+#   輸出 per_side.csv 逐位元相同。Windows 的 Intel OpenMP 也讀這個變數,還沒在 Windows 量過,所以只在 Linux 設。外部已設定時以外部為準。
+# 2026-12-15(使用者同意,只限 Linux): torch 執行緒數預設 8(伺服器 i9-10980XE 預設 18)。伺服器 3090 GPU 版 103 張:
+#   每張 242 → 202 ms(−17%;stage2_model −12.5、position −10、preprocess −5.5 ms),4 個和 8 個一樣快,綁核心沒有再變快;
+#   32 次的 per_side.csv 逐位元相同(EXPERIMENTS.md「thr1: J 的執行緒數對照」)。筆電 Linux 的 CPU 版(OpenVINO 不讀這個變數)
+#   linux3 固定環境也是 8 個執行緒,預設環境下還沒重量。外部已設定 OMP_NUM_THREADS 時以外部為準(要重現舊行為設 18 或核心數)。
+if platform.system() == "Linux":
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    os.environ.setdefault("OMP_NUM_THREADS", "8")
+
 import cv2
 import numpy as np
 import torch
@@ -93,11 +108,35 @@ class TorchUNet:
         self.net, self.half, self.size = net.eval().cuda(), half, size
         if half:
             self.net.half()
+        self.graphs = {}  # 2026-12-16 --unet-graph: 每種輸入形狀第一次出現時擷取一個 CUDA Graph(deploy_app 會用 batch 2)
+
+    def forward(self, x):
+        # 2026-12-16 --unet-graph: 把整個 U-Net forward 錄成 CUDA Graph,之後只要把輸入複製進固定的 buffer 再重播,
+        #   省掉 PyTorch 每一層的 Python 呼叫與 kernel 下指令開銷(伺服器 3090 瘦身 FP16 每次 3.85 → 2.40 ms,輸出逐位元相同,
+        #   overhead_feasibility.py)。輸出是固定 buffer,下一次重播前就用完(後面的 float / 放大都會產生新 tensor)。
+        if not UNET_GRAPH:
+            return self.net(x)
+        key = (tuple(x.shape), x.dtype)
+        if key not in self.graphs:
+            static_in = x.clone()
+            s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    self.net(static_in)
+            torch.cuda.current_stream().wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                static_out = self.net(static_in)
+            self.graphs[key] = (g, static_in, static_out)
+        g, static_in, static_out = self.graphs[key]
+        static_in.copy_(x)
+        g.replay()
+        return static_out
 
     def __call__(self, gray):
         h, w = gray.shape
         x = torch.from_numpy(np.ascontiguousarray(unet_input(gray, self.size))).cuda()
-        logits = self.net(x.half() if self.half else x).float()
+        logits = self.forward(x.half() if self.half else x).float()
         up = torch.nn.functional.interpolate(logits, size=(h, w), mode="bilinear", align_corners=False)
         if FAST_ARGMAX:
             l0, l1, l2 = up[0]
@@ -144,6 +183,13 @@ def load_accel(seed, folds):
 
 THROTTLE_OFF = False  # 2026-11-16: main() 預設呼叫 no_throttle.disable()(--allow-throttle 可關)
 DEVICE = "cpu"  # 2026-11-15 --device: cpu = OpenVINO(正式部署版本);cuda = 三個模型都用 PyTorch 在 NVIDIA GPU 上跑
+# 2026-12-12 --yolo-half / --yolo-engine(只在 --device cuda): 兩個 YOLO 改 PyTorch FP16,或改用 TensorRT engine(資料夾內 teeth.engine、t32.engine,
+#   要在同一張 GPU 上匯出);預設不變(PyTorch FP32)。輸出會和 FP32 不同,要用測試集評分
+YOLO_HALF, YOLO_ENGINE = False, None
+# 2026-12-15 --overlap-t32: 32 類模型(new_teeth,只給旗標用)和牙齒模型互不相依,stage1 一開始就丟到背景執行緒,
+#   讓它的 GPU 運算和牙齒模型的 CPU 後處理(分上下顎、找下顎骨、參考線)重疊。None = 關(預設)
+OVERLAP_POOL = None
+UNET_GRAPH = False  # 2026-12-16 --unet-graph(只在 --device cuda,預設開;--no-unet-graph 關)
 
 
 class Device:
@@ -232,7 +278,12 @@ def load_yolo(kind):
 def _load_yolo(kind):
     # pt = PyTorch(伺服器評分的原設定);ov_fp32 = OpenVINO FP32 動態輸入(筆電計時的原設定);ov_int8 = yolo_int8_export.py 的 INT8
     if DEVICE == "cuda":  # 2026-11-15: 兩個牙齒模型都是 PyTorch FP32 在 GPU 上(32 類模型沒有 INT8;解析度照 --t32-imgsz)
-        return Sized(Device(YOLO(TEETH_MODEL), device=0), 1024), Device(YOLO(TEETH32), device=0)
+        if YOLO_ENGINE:
+            eng = Path(YOLO_ENGINE)
+            return (Sized(Device(YOLO(str(eng / "teeth.engine"), task="segment"), device=0), 1024),
+                    Device(YOLO(str(eng / "t32.engine"), task="segment"), device=0))
+        extra = {"half": True} if YOLO_HALF else {}
+        return Sized(Device(YOLO(TEETH_MODEL), device=0, **extra), 1024), Device(YOLO(TEETH32), device=0, **extra)
     if kind == "pt":
         return Sized(YOLO(TEETH_MODEL), 1024), YOLO(TEETH32)
     if TEETH_OV:
@@ -283,6 +334,7 @@ def root_flag(lower, q):
 
 def stage1(img, teeth, model32, clock):
     # 回傳 (lower, rois{side: box}, sides{quadrant: (lines, flag_fdi, flag_side, notes)})
+    fut = OVERLAP_POOL.submit(new_teeth, model32, img) if OVERLAP_POOL else None
     _, lower = clock("stage1", process_and_separate_jaws, img, teeth)
     lower = clock("stage1", assign_fdi_indices, lower) if lower else []
     h, w = img.shape[:2]
@@ -296,7 +348,7 @@ def stage1(img, teeth, model32, clock):
     if lower:
         clock("crop", crop)
     sides = {}
-    new = clock("flags", new_teeth, model32, img)
+    new = clock("flags", fut.result) if fut else clock("flags", new_teeth, model32, img)
     count = {q: sum(1 for t in lower if t.get("fdi_id", "")[:1] == q and t["fdi_id"][1:] in "1234567") for q in "34"}
     for q in (3, 4):
         notes = {}
@@ -322,14 +374,23 @@ def stage1(img, teeth, model32, clock):
     return lower, rois, sides
 
 
-def side_rows(img, rois, sides, models, clock):
+def side_gray(img, box, clock):
+    # 第二階段的 ROI 前處理(2026-12-12 從 side_rows 拆出來,行為不變;deploy_app.py 的 GPU 左右合成 batch 先算好兩側再一起推論)
+    x1, y1, x2, y2 = box
+    roi = clock("preprocess", lambda: jpeg(unsharp_mask(jpeg(img[y1:y2, x1:x2]), **UNSHARP)))
+    return clock("preprocess", cv2.cvtColor, roi, cv2.COLOR_BGR2GRAY)
+
+
+def side_rows(img, rois, sides, models, clock, preds=None):
     # 每個有 ROI 的側: 第二階段 + 牙位;回傳 {quadrant: row}, {quadrant: (box, masks)}
+    # preds(2026-12-12): {side: (pred, 跑了幾個模型)} 已經算好時直接用(deploy_app.py --gpu-batch),不給 = 原本逐側串接
     rows, masks = {}, {}
     for side, (x1, y1, x2, y2) in rois.items():
         q = QUADRANT[side]
-        roi = clock("preprocess", lambda: jpeg(unsharp_mask(jpeg(img[y1:y2, x1:x2]), **UNSHARP)))
-        gray = clock("preprocess", cv2.cvtColor, roi, cv2.COLOR_BGR2GRAY)
-        pred, n = cascade(models, gray, clock)
+        if preds is None:
+            pred, n = cascade(models, side_gray(img, (x1, y1, x2, y2), clock), clock)
+        else:
+            pred, n = preds[side]
         lines, flag_fdi, flag_side, st = sides[q]
         def position():
             poly = largest_contour(pred["mf"])
@@ -446,7 +507,7 @@ def run_time(args, out):
     env = environment()
     env["throttle_off"] = int(THROTTLE_OFF)
     print(f"環境: 電源 {env['power']}、電量 {env['battery']}%{'(充電中)' if env['charging'] else ''}、電源模式 {env['mode']}、開始前 CPU 使用率 {env['cpu_load']}%、"
-          f"power throttling {'已關閉' if THROTTLE_OFF else '沒有關閉(背景執行可能變慢)'}", flush=True)
+          f"power throttling {'已關閉' if THROTTLE_OFF else '沒有關閉(背景執行可能變慢)' if os.name == 'nt' else '不適用(非 Windows)'}", flush=True)
     if env["power"] == "battery" and not args.allow_battery:
         raise SystemExit("筆電沒有接電源(電池供電時每張會慢到約 4 倍),不計時。接上電源後再跑;真的要量請加 --allow-battery。")
     # 2026-11-15(使用者要求): 充電中也拒絕;11/14 time5 那輪是接上電源後在充電,整體偏慢(crop / preprocess 是正常的 1.8 / 1.3 倍)
@@ -475,20 +536,24 @@ def run_time(args, out):
             print(f"[{i}/{len(panos)}] {wall:.0f} ms, ROI {len(rois)}, 模型 {rows[-1]['models_run']} 次", flush=True)
     write(out / "timing.csv", rows)
     write(out / "per_side.csv", sides_out)
-    import openvino as ov
     import deployment.timing_env as timing_env
     end = environment()
     try:
         grow = int(end["pagefile_mb"]) - int(env["pagefile_mb"])
     except (TypeError, ValueError):
         grow = None
-    hw = ov.Core().get_property('CPU', 'FULL_DEVICE_NAME') + (f" + {torch.cuda.get_device_name(0)}" if DEVICE == "cuda" else "")
+    try:  # 2026-12-14: 伺服器 conda 環境沒有 openvino(GPU 計時用不到),改讀 /proc/cpuinfo
+        import openvino as ov
+        cpu_name = ov.Core().get_property('CPU', 'FULL_DEVICE_NAME')
+    except ImportError:
+        cpu_name = next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), platform.processor())
+    hw = cpu_name + (f" + {torch.cuda.get_device_name(0)}" if DEVICE == "cuda" else "")
     lines = [f"# 部署流程延遲({platform.node()},{hw})", "",
              f"- 全景片 {len(rows)} 張(暖機 {args.warmup} 張不計),ROI {sum(r['rois'] for r in rows)} 個,"
              f"每個 ROI 平均跑 {sum(r['models_run'] for r in rows) / max(1, sum(r['rois'] for r in rows)):.2f} 個 {args.precision.upper()} U-Net;"
              f"第一階段與 32 類模型 {dict(pt='PyTorch CUDA FP32' if DEVICE == 'cuda' else 'PyTorch CPU', ov_fp32='OpenVINO FP32', ov_int8='OpenVINO INT8', ov_mixed='第一階段 OpenVINO FP32、32 類 INT8')[args.yolo] if not TEETH_OV else f'第一階段 {TEETH_OV}、32 類 INT8'};串接式輸出 {CASCADE_OUT}{f';先跑 {FIRST_TAG}' if FIRST_TAG else ''}{f';前處理 {PRE}' if PRE else ''};U-Net 執行緒 {args.threads or '預設'}",
              f"- 環境: 開始 {env['time']},電源 {env['power']}、電量 {env['battery']}%{'(充電中)' if env['charging'] else ''}、電源模式 {env['mode']}、"
-             f"開始前 CPU 使用率 {env['cpu_load']}%、power throttling {'已關閉' if env['throttle_off'] else '沒有關閉'};結束時電源 {end['power']}",
+             f"開始前 CPU 使用率 {env['cpu_load']}%、power throttling {'已關閉' if env['throttle_off'] else '沒有關閉' if os.name == 'nt' else '不適用(非 Windows)'};結束時電源 {end['power']}",
              f"- 記憶體: 開始 {timing_env.describe(env)};結束 {timing_env.describe(end)}"
              + (";**分頁檔增加超過 200 MB,這一輪可能有用到分頁檔,數字不能用**" if grow is not None and grow > 200 else ""),
              f"- 每張全景片牆鐘時間 平均 {statistics.mean(r['wall_ms'] for r in rows):.1f} ms、中位數 {statistics.median(r['wall_ms'] for r in rows):.1f} ms、"
@@ -713,6 +778,14 @@ def main():
     parser.add_argument("--openvino-yolo", action="store_true", help="計時: 第一階段與 32 類模型也用 OpenVINO FP32 CPU")
     parser.add_argument("--name", default=None)
     parser.add_argument("--precision", choices=["int8", "fp32", "fp16"], default="int8", help="第二階段 U-Net 的精度(計時比較用;fp16 只用在 --device cuda)")
+    parser.add_argument("--unet-graph", dest="unet_graph", action="store_true", default=True,
+                        help="--device cuda: U-Net 用 CUDA Graph 重播(2026-12-16 起預設開;ug1: 130.5 → 122 ms,輸出逐位元相同)")
+    parser.add_argument("--no-unet-graph", dest="unet_graph", action="store_false", help="關掉 U-Net CUDA Graph(重現 12/16 之前的 GPU 版)")
+    parser.add_argument("--no-fast-jaws", dest="fast_jaws", action="store_false",
+                        help="關掉 fdi_cropped.FAST_JAWS(2026-12-16 起預設開: 候選牙 mask 只存框內、上下顎分群改一維精確解;954 張逐項相同)")
+    parser.add_argument("--overlap-t32", action="store_true", help="32 類模型在背景執行緒和牙齒模型的 CPU 後處理重疊(2026-12-15,試驗中)")
+    parser.add_argument("--yolo-half", action="store_true", help="--device cuda: 兩個 YOLO 改 PyTorch FP16(2026-12-12;預設 FP32)")
+    parser.add_argument("--yolo-engine", help="--device cuda: 兩個 YOLO 改用這個資料夾的 TensorRT engine(teeth.engine、t32.engine;2026-12-12)")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
                         help="cpu = OpenVINO(正式部署版本);cuda = 兩個牙齒模型 PyTorch FP32 + U-Net PyTorch FP32 / FP16 在 NVIDIA GPU 上(2026-11-15)")
     # 2026-11-13 定為正式部署版本: 第一階段 OpenVINO FP32 + 32 類 INT8(ov_mixed)、U-Net INT8 串接式聯集輸出
@@ -756,7 +829,7 @@ def main():
                         help="評分: 第二階段改用加速器路線的瘦身 + INT8 QAT 整數模型(1:4 或 dense;_rtl = 11/11 RTL 定點規格),PyTorch CPU;2026-12-06")
     parser.add_argument("--allow-throttle", action="store_true", help="不要關掉 Windows 的 power throttling(2026-11-16 以前的行為;背景執行時第一階段會慢約 1.5 倍)")
     args = parser.parse_args()
-    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE, ACCEL, ROOT_FLAG
+    global CASCADE_OUT, TEETH_OV, UNET_WEIGHTS, TEETH_IMGSZ, T32_IMGSZ, FIRST_TAG, PRE, FLIP_FLAG, MARGIN_REFER, FAST_ARGMAX, DEVICE, THROTTLE_OFF, GAP_FLAG, RULE, ACCEL, ROOT_FLAG, YOLO_HALF, YOLO_ENGINE, OVERLAP_POOL, UNET_GRAPH
     # 2026-11-17: 只有 --time 才寫 timing_env_log.csv(評分不算計時);OMEN 模式由 --omen-mode 傳給 timing_env
     if args.omen_mode:
         os.environ["OMEN_MODE"] = args.omen_mode
@@ -769,6 +842,15 @@ def main():
         import deployment.timing_env as timing_env
         timing_env.begin()
     DEVICE = args.device
+    UNET_GRAPH = args.unet_graph and DEVICE == "cuda"
+    import stage1.fdi_cropped as fdi_cropped
+    fdi_cropped.FAST_JAWS = args.fast_jaws
+    if args.overlap_t32:
+        from concurrent.futures import ThreadPoolExecutor
+        OVERLAP_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="t32")
+    YOLO_HALF, YOLO_ENGINE = args.yolo_half, args.yolo_engine
+    if (YOLO_HALF or YOLO_ENGINE) and DEVICE != "cuda":
+        raise SystemExit("--yolo-half / --yolo-engine 只用在 --device cuda")
     if DEVICE == "cuda":
         if not torch.cuda.is_available():
             raise SystemExit("--device cuda: 這台機器沒有可用的 CUDA GPU")

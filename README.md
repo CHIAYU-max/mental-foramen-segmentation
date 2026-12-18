@@ -240,7 +240,8 @@ against the labels (`--score`) or times it (`--time`). The deployed configuratio
   replaces `argmax` (bit-identical);
 - the four referral rules of section 6 (the gap flag added on 6 Dec 2026).
 
-Five seeds on the test set: tooth position 91.6% (96.5% adjudicated), 41.2% of sides referred, 90.4% of the answered sides
+Five seeds on the test set: tooth position 91.6% (96.5% adjudicated; both against the original labels, a blinded
+re-labelling of tooth position is in progress), 41.2% of sides referred, 90.4% of the answered sides
 correct, 5.6% silent errors (2.9% adjudicated); without the gap flag 37.9%, 88.4% and 7.2%. The foramen hit rate is about 1 point below the full-precision five-fold ensemble (−1.3,
 95% CI −3.1 to +0.2), while tooth position does not change. Against the same pipeline with the full decoder, the slim
 decoder changes tooth position by +1.4 points (95% CI −0.2 to +3.2), the foramen hit rate by −0.3 points and the foramen
@@ -249,17 +250,32 @@ speed below.
 
 ![Latency per radiograph by configuration](docs/figures/deploy_latency.svg)
 
-- Speed: about 0.60 s per radiograph on a laptop CPU (i5-13500H, 604 ms, p90 699 ms, over four rounds alternating with
-  the previous configuration at 649 ms in the same session; the fast contours save 32 ms in stage 1, and the rest of the
-  difference is noise in stage 2). The slim decoder had saved 144 ms before that (811 → 667 ms in its own alternating
-  session, 1.22× faster; p90 990 → 778 ms). With the full decoder, INT8 makes the
-  U-Net 3.0× faster and the whole pipeline 2.3× faster. The GPU version (PyTorch, U-Net in FP16) also uses the slim
-  decoder since 7 Dec 2026: on the RTX 4050 it takes 172 ms per radiograph against 182 ms with the full decoder (median,
+- Speed: about 0.42 s per radiograph on a laptop CPU (i5-13500H, 419 ms, p90 497 ms, 17 Dec 2026, over four rounds
+  alternating with the previous configuration at 611 ms in the same session; 1.46× faster). The gain comes from one
+  setting: after each operation the Intel OpenMP threads of PyTorch keep spinning for about 200 ms and compete with
+  OpenVINO for the cores, so the pipeline sets `KMP_BLOCKTIME=0` before importing torch (stage 1 −102 ms, U-Net −74 ms;
+  outputs bit-identical). Before that, the fast contours saved 32 ms in stage 1 (649 → 604 ms on 5 Dec), and the slim
+  decoder 144 ms (811 → 667 ms in its own alternating session, 1.22× faster; p90 990 → 778 ms). With the full decoder,
+  INT8 makes the U-Net 3.0× faster and the whole pipeline 2.3× faster. The GPU version (PyTorch, U-Net in FP16) also uses
+  the slim decoder since 7 Dec 2026 (on the RTX 4050, 172 against 182 ms per radiograph with the full decoder, median of
   four alternating rounds; p90 204 vs 227 ms), and over five seeds its tooth position (+1.2 points), referral (−0.3) and
-  hit rate (+0.7) stay within the pre-set limits. With the slim decoder
+  hit rate (+0.7) stay within the pre-set limits. Since 16 Dec it copies only each mask's box back to the CPU, replays
+  the U-Net as a CUDA Graph and uses the fast contours, all with bit-identical outputs: 131 ms per radiograph on the
+  RTX 4050 (p90 152 ms; 166 ms without the fast contours in the same session) and 104.5 ms on an RTX 3090 (242 ms
+  before these changes). With the slim decoder
   (before the fast contours), 46% of the CPU time is stage 1 and 39% the U-Net, so stage 1 is now the larger share; a
   profile of stage 1 on the server CPU put 117 of its 163 ms in the YOLO model and 46 ms in post-processing, which the
   fast contours cut to 23 ms (`stage1/stage1_profile.py`).
+- Running it as a service (`deployment/deploy_app.py`; same pipeline code and defaults, outputs bit-identical to
+  `deploy_pipeline.py` in every run below): `watch` keeps the models loaded and processes radiographs as they appear in a
+  folder. `--backend notorch` runs the CPU version without PyTorch or Ultralytics (`deployment/ov_yolo.py` reproduces the
+  YOLO pre- and post-processing on OpenVINO, `deployment/torch_stub.py` stubs the imports; with `--upsample exact`):
+  the same time per radiograph, half the memory (2.1 → 1.0 GB) and a cold start to the first result of 5.4 s instead of
+  9.2 s (3.9 s with the OpenVINO compile cache). For a batch, `--pipeline` overlaps stage 1 of the next radiograph with
+  stage 2 of the current one (−24% time per radiograph on the CPU, −17% on the RTX 4050), and `--workers K` runs K
+  processes that share the GPU (RTX 4050, K = 2: −34%; RTX 3090, K = 4: 2.1× the throughput); both make each single
+  radiograph slower, so they suit batch processing, not one radiograph at a time. These runs (18 Dec, four alternating
+  rounds) time the whole batch including writing the results, so their absolute times are higher than with `--time`.
 - What did not make it in: INT8 for stage 1 costs 2–4.5 points of tooth position, and mixed precision, accuracy-aware
   quantization and distillation QAT did not fix that without keeping most blocks in FP32 (`stage1/stage1_int8.py`);
   stage 1 below 1024 px fails the same check (`stage1/stage_imgsz.py`); 2:4 sparse weights are not faster on the CPU
@@ -405,6 +421,7 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 | `stage1/stage1_int8.py`, `stage1/stage_imgsz.py`, `stage1/yolo_int8_export.py`, `stage1/stage1_split.py` | INT8 and lower resolution for the tooth models; stage-1 time breakdown |
 | `stage1/teeth32_adapt.py` | Self-training of the 32-class tooth model on unlabeled radiographs |
 | `deployment/deploy_pipeline.py`, `deployment/fast_masks.py`, `deployment/score_from_csv.py`, `deployment/flag_variants.py` | Deployed pipeline: scoring, timing, CPU (OpenVINO) and GPU (PyTorch) versions |
+| `deployment/deploy_app.py`, `deployment/ov_yolo.py`, `deployment/torch_stub.py` | Running the deployed pipeline as a resident service, without PyTorch on the CPU, overlapped (`--pipeline`) or in several processes (`--workers`) |
 | `deployment/fast_contours_check.py`, `stage1/stage1_profile.py` | Point-by-point check of the fast tooth contours against the original; stage-1 profile |
 | `deployment/bottleneck.py`, `deployment/unet_call_split.py`, `deployment/unet_int8_bench.py`, `deployment/pipeline_timing.py` | Where accuracy and time are lost; U-Net call breakdown; INT8 against FP32 |
 | `deployment/int8_quant.py`, `deployment/int8_ensemble.py`, `deployment/cascade_infer.py`, `deployment/single_small_lcc.py`, `deployment/distill_ensemble.py` | INT8 quantization, the cascade, a small single model, ensemble distillation |

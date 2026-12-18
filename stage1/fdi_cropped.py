@@ -33,6 +33,61 @@ def calculate_iou(t1, t2):
     union = t1['pixels'] + t2['pixels'] - intersection
     return 0.0 if union == 0 else intersection / union
 
+# 2026-12-16 FAST_JAWS(deploy_pipeline 預設開;其他腳本維持原本做法):
+#   1. 候選牙 mask 只存外接框那一塊(CropMask),不再每顆畫一張原圖大小的 mask(每張約 28 顆 × 3.4 MB)。
+#      下游(IoU 去重、tooth_pixels、contour)都只切自己的框或兩個框的交集,切出來的內容和原圖大小 mask 逐像素相同。
+#   2. 上下顎分群: sklearn KMeans(2 群、n_init=10)改成一維兩群的精確解(排序後試每個切點,取群內平方和最小)。
+FAST_JAWS = False
+
+
+class CropMask:
+    # 只存外接框內容的「原圖大小 mask」: m[y1:y2, x1:x2] 傳回和完整 mask 相同的內容(框內是 view,超出框的部分補 0)
+    __slots__ = ("a", "x0", "y0", "shape", "dtype")
+
+    def __init__(self, a, x0, y0, shape):
+        self.a, self.x0, self.y0, self.shape, self.dtype = a, x0, y0, shape, a.dtype
+
+    def full(self):
+        z = np.zeros(self.shape, dtype=self.a.dtype)
+        z[self.y0:self.y0 + self.a.shape[0], self.x0:self.x0 + self.a.shape[1]] = self.a
+        return z
+
+    def __array__(self, dtype=None, copy=None):
+        z = self.full()
+        return z if dtype is None else z.astype(dtype)
+
+    def __getitem__(self, key):
+        if not (isinstance(key, tuple) and len(key) == 2 and all(isinstance(k, slice) and k.step in (None, 1) for k in key)):
+            return self.full()[key]
+        (y1, y2, _), (x1, x2, _) = key[0].indices(self.shape[0]), key[1].indices(self.shape[1])
+        y2, x2 = max(y1, y2), max(x1, x2)
+        h, w = self.a.shape
+        if self.y0 <= y1 and y2 <= self.y0 + h and self.x0 <= x1 and x2 <= self.x0 + w:
+            return self.a[y1 - self.y0:y2 - self.y0, x1 - self.x0:x2 - self.x0]
+        out = np.zeros((y2 - y1, x2 - x1), dtype=self.a.dtype)
+        oy1, oy2, ox1, ox2 = max(y1, self.y0), min(y2, self.y0 + h), max(x1, self.x0), min(x2, self.x0 + w)
+        if oy1 < oy2 and ox1 < ox2:
+            out[oy1 - y1:oy2 - y1, ox1 - x1:ox2 - x1] = self.a[oy1 - self.y0:oy2 - self.y0, ox1 - self.x0:ox2 - self.x0]
+        return out
+
+
+def two_means_1d(y):
+    # 一維兩群 k-means 的全域最佳解: 排序後兩群一定是連續的一段;回傳 (labels, centers),和 KMeans.fit_predict / cluster_centers_ 的用法一樣
+    v = np.asarray(y, dtype=float).ravel()
+    order = np.argsort(v, kind="stable"); sv = v[order]
+    n = len(sv)
+    best, k_best = None, None
+    for k in range(1, n):
+        a, b = sv[:k], sv[k:]
+        sse = ((a - a.mean()) ** 2).sum() + ((b - b.mean()) ** 2).sum()
+        if best is None or sse < best:
+            best, k_best = sse, k
+    if k_best is None or sv[k_best - 1] == sv[k_best]:
+        return None
+    labels = np.zeros(n, dtype=int); labels[order[k_best:]] = 1
+    return labels, np.array([[sv[:k_best].mean()], [sv[k_best:].mean()]])
+
+
 def process_and_separate_jaws(img_array, model):
     H, W, _ = img_array.shape
     results = model(img_array, retina_masks=True, verbose=False)
@@ -51,10 +106,16 @@ def process_and_separate_jaws(img_array, model):
         if len(poly) == 0: continue
             
         pts = poly.astype(np.int32)
-        mask = np.zeros((H, W), dtype=np.uint8)
-        cv2.fillPoly(mask, [pts], 1)
         bx, by, bw, bh = cv2.boundingRect(pts)
         bbox = (max(bx, 0), max(by, 0), min(bx + bw, W), min(by + bh, H))
+        if FAST_JAWS:
+            sub = np.zeros((max(0, bbox[3] - bbox[1]), max(0, bbox[2] - bbox[0])), dtype=np.uint8)
+            if sub.size:
+                cv2.fillPoly(sub, [pts], 1, offset=(-bbox[0], -bbox[1]))
+            mask = CropMask(sub, bbox[0], bbox[1], (H, W))
+        else:
+            mask = np.zeros((H, W), dtype=np.uint8)
+            cv2.fillPoly(mask, [pts], 1)
 
         x1, y1, x2, y2 = map(int, boxes[i])
         margin = 5
@@ -91,10 +152,15 @@ def process_and_separate_jaws(img_array, model):
     if len(valid_teeth) < 2: return [], []
 
     y_coords = np.array([t['cy'] for t in valid_teeth]).reshape(-1, 1)
-    kmeans = KMeans(n_clusters=2, random_state=42, n_init=10)
-    labels = kmeans.fit_predict(y_coords)
+    exact = two_means_1d(y_coords) if FAST_JAWS else None
+    if exact is not None:
+        labels, centers = exact
+    else:
+        kmeans = KMeans(n_clusters=2, random_state=42, n_init=10)
+        labels = kmeans.fit_predict(y_coords)
+        centers = kmeans.cluster_centers_
 
-    upper_label, lower_label = (0, 1) if kmeans.cluster_centers_[0] < kmeans.cluster_centers_[1] else (1, 0)
+    upper_label, lower_label = (0, 1) if centers[0] < centers[1] else (1, 0)
     
     lower_jaw = sorted([valid_teeth[i] for i, l in enumerate(labels) if l == lower_label], key=lambda x: x['cx'])
     upper_jaw = sorted([valid_teeth[i] for i, l in enumerate(labels) if l == upper_label], key=lambda x: x['cx'])
@@ -184,8 +250,9 @@ def find_mandibular_border(img_array, premolar_y_max, search_x_min, search_x_max
     Finds the jawline using Adaptive Peak Suppression. If the jawline is missing,
     it falls back to a distance proportional to the patient's actual tooth size.
     """
-    gray = cv2.cvtColor(img_array, cv2.COLOR_BGR2GRAY) if len(img_array.shape) == 3 else img_array
-    roi = gray[premolar_y_max:, search_x_min:search_x_max]
+    # 2026-12-15: 只把用到的 ROI 轉灰階(原本先轉整張再切;cvtColor 逐像素,結果相同,每次省約 1.2 ms)
+    src = img_array[premolar_y_max:, search_x_min:search_x_max]
+    roi = cv2.cvtColor(src, cv2.COLOR_BGR2GRAY) if len(img_array.shape) == 3 else src
     
     # If the image ends right at the root tip, use the proportional fallback
     if roi.shape[0] < 50 or roi.shape[1] < 10: 
