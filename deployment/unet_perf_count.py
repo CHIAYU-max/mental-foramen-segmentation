@@ -55,7 +55,31 @@ def time_runs(compiled, x, n):
     return statistics.median(ts), acc, info0
 
 
+def use_tag(tag):
+    """2026-12-18 --tag(使用者要求補測瘦身解碼器): 改剖析 <tag> 的種子 0 第 0 折。INT8 用部署版本的 int8_pano 模型,
+    FP32 由同一組 PyTorch 權重轉成 OpenVINO(同 deploy_pipeline.load_models 的 fp32);輸出在 perf_count/<主機>/<tag>/。"""
+    global OUT
+    OUT = ROOT / "compare_results/perf_count" / platform.node() / tag
+    OUT.mkdir(parents=True, exist_ok=True)
+    fp32 = OUT / "unet_fp32.xml"
+    if not fp32.exists():
+        import torch
+        from stage2.kfold_pano import PROJECT
+        from stage2.kfold_unet_variants import CONFIGS, build_model
+        net = build_model({**CONFIGS[tag], "pretrained": False})
+        net.load_state_dict(torch.load(ROOT / "compare_results" / PROJECT / "weights" / f"{tag}_fold0.pth", map_location="cpu")["model_state_dict"])
+        ov.save_model(ov.convert_model(net.eval(), example_input=torch.zeros(SHAPE)), fp32, compress_to_fp16=False)
+    MODELS["int8"] = ROOT / f"compare_results/int8_pano/models/{tag}_s0_fold0_int8.xml"
+    MODELS["fp32"] = fp32
+
+
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", help="改剖析這個設定(例如 r34_imagenet_aug_slimhalf);預設是 11/15 的主模型")
+    a = ap.parse_args()
+    if a.tag:
+        use_tag(a.tag)
     OUT.mkdir(parents=True, exist_ok=True)
     core = ov.Core()
     rng = np.random.default_rng(0)

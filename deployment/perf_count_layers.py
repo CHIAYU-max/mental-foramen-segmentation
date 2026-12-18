@@ -5,6 +5,7 @@
 import csv
 import re
 import platform
+import sys
 from collections import defaultdict
 
 import torch
@@ -13,9 +14,13 @@ from stage2.compare_yolo_unet import ROOT
 from stage2.kfold_unet_variants import CONFIGS, build_model
 
 D = ROOT / "compare_results" / "perf_count" / platform.node()
+# 2026-12-18 --tag(使用者要求補測瘦身解碼器): 讀 unet_perf_count --tag 的結果(perf_count/<主機>/<tag>/),PyTorch 形狀也用同一個設定
+TAG = sys.argv[sys.argv.index("--tag") + 1] if "--tag" in sys.argv else "r34_imagenet_aug"
+if TAG != "r34_imagenet_aug":
+    D = D / TAG
 
 # PyTorch 端: 每個卷積的形狀與 MAC(R34/512,輸入 1×1×512×512)
-model = build_model({**CONFIGS["r34_imagenet_aug"], "pretrained": False}).eval()
+model = build_model({**CONFIGS[TAG], "pretrained": False}).eval()
 info = {}
 
 
@@ -93,7 +98,7 @@ with open(D / "layers.csv", "w", newline="", encoding="utf-8-sig") as f:
     w.writerows(rows)
 
 tot = dict(gmac=sum(r["gmac"] for r in rows), i8=sum(i8.values()) + sum(rest8.values()), f32=sum(f32.values()) + sum(rest32.values()))
-L = [f"# U-Net R34/512 逐層: 運算量、實際速度、INT8 / FP32(筆電 i5-13500H,OpenVINO CPU PERF_COUNT,合成影像)", "",
+L = [f"# U-Net {TAG} 逐層: 運算量、實際速度、INT8 / FP32(筆電 i5-13500H,OpenVINO CPU PERF_COUNT,合成影像)", "",
      f"- 卷積 {len(rows)} 層、{tot['gmac']:.1f} GMAC;逐節點加總 INT8 {tot['i8']:.1f} ms、FP32 {tot['f32']:.1f} ms(同一次量測內比較)", "",
      "## 依區塊", "", "| 區塊 | 層數 | GMAC | GMAC 佔比 | INT8 ms | INT8 時間佔比 | INT8 GMAC/s | FP32 ms | FP32 GMAC/s | INT8 快幾倍 |",
      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]

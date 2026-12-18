@@ -191,7 +191,8 @@ Tooth position follows Tebo & Telford: which tooth the foramen lies beneath, jud
   and automatically cropped ROIs give the same answers as manual ones. The rule alone on the ground-truth foramen agrees on
   98 / 103; the 5 disagreements lie just past the rule's boundary and were relabeled after review (rule 103 / 103, pipeline
   95.7%), which is reported separately because the review came after seeing the rule (`position/position_report.py`,
-  `position/position_seeds.py`).
+  `position/position_seeds.py`). All tooth-position numbers in this README are against these original labels; a blinded
+  re-labelling of the test set is in progress.
 - The U-Net's lead over YOLO26s carries over to tooth position: +3.3 points (95% CI 0.4–6.6). The quantized, fixed-point
   and smaller models of sections 7–8 show no loss in tooth position (all CIs include 0).
 - Missing teeth (21) and wrong FDI numbering (8), 22% of the foramina, have no valid answer. Two flags send a side to review:
@@ -216,8 +217,11 @@ Tooth position follows Tebo & Telford: which tooth the foramen lies beneath, jud
   after a tooth is detected or numbered differently. Re-running stage 1 on the mirrored radiograph and referring when the
   answers differ catches some of these, but adds 0.36 s and is left as an option (`stage1/stage1_lines_robust.py`,
   `stage1/stage1_flag_robust.py`, `deployment/deploy_pipeline.py --flip-flag`).
-- Not adopted: correcting the predicted foramen's width or centroid (no systematic bias), and a midline rule between adjacent
-  tooth axes, which needs a relabeled test set before it can be compared (`position/position_improve.py`, `position/midline_rule.py`).
+- Not adopted: correcting the predicted foramen's width or centroid (no systematic bias; `position/position_improve.py`).
+- The tooth-position definition is moving from the Tebo & Telford tooth axes to a midline rule between adjacent teeth
+  (decided 18 Nov 2026; `position/position_rules.py`, with its own boundary-margin threshold). Its details are being
+  finalized on a development set together with the blinded re-labelling, so the numbers in this README still use the
+  tooth-axis rule and `--rule` keeps it as the default for now (`position/midline_rule.py`, `position/midline_teeth32.py`).
   A root-count anchor flag (the first two-rooted tooth from x4 on should be x6; `position/root_count.py`, designed on
   non-test sides only) was checked once on the test set with pre-set criteria and not adopted: on top of the 32-class and
   gap flags it referred no additional abnormal side and 9 more normal ones per run, and replacing the 32-class flag with
@@ -262,10 +266,10 @@ speed below.
   hit rate (+0.7) stay within the pre-set limits. Since 16 Dec it copies only each mask's box back to the CPU, replays
   the U-Net as a CUDA Graph and uses the fast contours, all with bit-identical outputs: 131 ms per radiograph on the
   RTX 4050 (p90 152 ms; 166 ms without the fast contours in the same session) and 104.5 ms on an RTX 3090 (242 ms
-  before these changes). With the slim decoder
-  (before the fast contours), 46% of the CPU time is stage 1 and 39% the U-Net, so stage 1 is now the larger share; a
-  profile of stage 1 on the server CPU put 117 of its 163 ms in the YOLO model and 46 ms in post-processing, which the
-  fast contours cut to 23 ms (`stage1/stage1_profile.py`).
+  before these changes). With the slim decoder (before the fast contours), 46% of the CPU time was stage 1 and 39% the
+  U-Net; a profile of stage 1 on the server CPU put 117 of its 163 ms in the YOLO model and 46 ms in post-processing,
+  which the fast contours cut to 23 ms (`stage1/stage1_profile.py`). `KMP_BLOCKTIME=0` then saved more in stage 1, so in
+  the deployed version the U-Net is again the larger share (stage 1 158 ms, 38%; U-Net 184 ms, 44%; 17 Dec).
 - Running it as a service (`deployment/deploy_app.py`; same pipeline code and defaults, outputs bit-identical to
   `deploy_pipeline.py` in every run below): `watch` keeps the models loaded and processes radiographs as they appear in a
   folder. `--backend notorch` runs the CPU version without PyTorch or Ultralytics (`deployment/ov_yolo.py` reproduces the
@@ -275,7 +279,9 @@ speed below.
   stage 2 of the current one (−24% time per radiograph on the CPU, −17% on the RTX 4050), and `--workers K` runs K
   processes that share the GPU (RTX 4050, K = 2: −34%; RTX 3090, K = 4: 2.1× the throughput); both make each single
   radiograph slower, so they suit batch processing, not one radiograph at a time. These runs (18 Dec, four alternating
-  rounds) time the whole batch including writing the results, so their absolute times are higher than with `--time`.
+  rounds) divide the time for the whole batch by the number of radiographs; their absolute times (474 ms per radiograph
+  on the CPU) are higher than the 419 ms measured with `--time`, and the cause is still being checked, so only the
+  relative changes are given here.
 - What did not make it in: INT8 for stage 1 costs 2–4.5 points of tooth position, and mixed precision, accuracy-aware
   quantization and distillation QAT did not fix that without keeping most blocks in FP32 (`stage1/stage1_int8.py`);
   stage 1 below 1024 px fails the same check (`stage1/stage_imgsz.py`); 2:4 sparse weights are not faster on the CPU
@@ -332,11 +338,14 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 - Folding the 46 BatchNorm layers into the convolutions raises the U-Net's intensity from 59.9 to 83.5 FLOP/byte and cuts
   the share of layer time spent in memory-bound layers from 40% to 19%; end-to-end latency on the RTX 3090 drops only from
   5.9 to 5.7 ms (median, two alternating runs each), because the convolutions already dominate (`hardware/roofline_profile.py --fuse`).
-- The deployed CPU runtime already fuses everything: OpenVINO folds BatchNorm, ReLU, the residual additions and the output
-  quantization into each of the 47 convolutions, and convolutions take 92.6% of the INT8 time. Every block runs at about the
-  same speed, so each block's share of time follows its share of multiply-accumulates; the high-resolution end of the decoder
-  (decoder 3 and the head) takes about 30%. Further speed-ups must come from fewer MACs, not from fusion
-  (`deployment/unet_perf_count.py`, `deployment/perf_count_layers.py`).
+- The deployed CPU runtime already fuses everything: on the slim decoder (18 Dec 2026), OpenVINO folds BatchNorm, ReLU,
+  the residual additions and the output quantization into each of the 45 convolutions, and convolutions take 90.7% of the
+  INT8 time (interpolation 5.3%, concatenation 1.6%). Every block except the 7×7 stem runs at about the same speed
+  (930–990 GMAC/s), so each block's share of time follows its share of multiply-accumulates. The slim decoder moved the
+  cost into the encoder: the encoder now takes 72% of the time (layer 3 alone 25%), and the high-resolution end of the
+  decoder (decoder 3 and the head) only 9%, against about 30% with the full decoder. Further speed-ups must come from
+  fewer MACs, now mainly in the encoder, not from fusion (`deployment/unet_perf_count.py --tag`,
+  `deployment/perf_count_layers.py --tag`).
 
 ![Share of MACs and of INT8 time per U-Net block](docs/figures/unet_layers.svg)
 
@@ -455,7 +464,8 @@ Measured per-layer roofline of the U-Net on an RTX 3090, and modeled latency acr
 Run scripts as modules from the repository root, for example `python -m stage2.kfold_pano`. Data paths point to a
 `datasets/` folder that is not part of this repository. Scripts from earlier stages are kept when they back a reported result.
 
-Environment: Python 3.10, PyTorch 2.9, Ultralytics 8.4, OpenVINO 2026.4 with NNCF.
+Environment: training on a server with Python 3.10; deployment and timing on a laptop with Python 3.13. Both use
+PyTorch 2.9.1 and Ultralytics 8.4.174; the CPU deployment uses OpenVINO 2026.4 with NNCF 3.4.
 
 ## Credits
 

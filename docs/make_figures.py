@@ -413,17 +413,18 @@ def robustness():
 
 
 def unet_layers():
-    # perf_count_layers.py(11/16): 筆電 i5-13500H,OpenVINO 2026.4 PERF_COUNT,INT8,合成影像;時間佔比 = 佔逐節點加總 71.3 ms
-    rows = [("Encoder stem", 1.5, 2.8), ("Encoder layer 1", 8.9, 8.7), ("Encoder layer 2", 11.2, 10.8), ("Encoder layer 3", 17.1, 16.1),
-            ("Encoder layer 4", 8.2, 8.0), ("Decoder 0 (32 × 32)", 5.9, 5.1), ("Decoder 1 (64 × 64)", 5.9, 5.1),
-            ("Decoder 2 (128 × 128)", 5.9, 5.3), ("Decoder 3 (256 × 256)", 17.7, 14.7), ("Head (512 × 512)", 17.8, 16.0)]
+    # perf_count_layers.py --tag r34_imagenet_aug_slimhalf(12/18,部署的瘦身解碼器;11/16 版是完整解碼器 40.9 GMAC / 71.3 ms):
+    # 筆電 i5-13500H,OpenVINO 2026.4 PERF_COUNT,INT8,合成影像;時間佔比 = 佔逐節點加總 28.3 ms
+    rows = [("Encoder stem", 2.6, 4.5), ("Encoder layer 1", 15.0, 13.4), ("Encoder layer 2", 18.9, 16.7), ("Encoder layer 3", 28.9, 25.2),
+            ("Encoder layer 4", 13.9, 12.7), ("Decoder 0 (32 × 32)", 4.4, 3.8), ("Decoder 1 (64 × 64)", 3.1, 2.7),
+            ("Decoder 2 (128 × 128)", 3.1, 2.7), ("Decoder 3 (256 × 256)", 10.0, 8.7), ("Head (256 × 256, upsampled)", 0.0, 0.2)]
     s = Svg(860, 96 + len(rows) * 30 + 62, "On the CPU, time follows the multiply-accumulates",
-            "U-Net INT8 in OpenVINO on the laptop CPU, per block. Convolutions run at 560–720 GMAC/s almost everywhere", "Share of MACs and of INT8 time per U-Net block")
-    s.legend(24, 74, [("Share of MACs (40.9 GMAC)", "a"), ("Share of INT8 time (71.3 ms)", "b")])
+            "Deployed slim decoder, INT8 in OpenVINO on the laptop CPU, per block; 930–990 GMAC/s except the 7×7 stem", "Share of MACs and of INT8 time per U-Net block")
+    s.legend(24, 74, [("Share of MACs (24.1 GMAC)", "a"), ("Share of INT8 time (28.3 ms)", "b")])
     left, right, top = 230, 800, 96
-    x = lambda v: left + v / 20 * (right - left)
+    x = lambda v: left + v / 30 * (right - left)
     bottom = top + len(rows) * 30
-    for t in (0, 5, 10, 15, 20):
+    for t in (0, 10, 20, 30):
         s.line(x(t), top, x(t), bottom, "grid")
         s.text(x(t), bottom + 19, f"{t}%", "s small", "middle")
     for i, (name, mac, ms) in enumerate(rows):
@@ -431,7 +432,7 @@ def unet_layers():
         s.text(left - 12, cy + 4, name, "t small", "end")
         for value, group, dy in ((mac, "a", -7), (ms, "b", 1)):
             s.parts.append(f'<rect x="{x(0):.1f}" y="{cy + dy:.1f}" width="{x(value) - x(0):.1f}" height="7" rx="2" class="{group} fill"/>')
-    s.text((left + right) / 2, bottom + 40, "Share of the U-Net total. Non-convolution nodes (interpolate, concat, reorder) are 7% of the time", "s small", "middle")
+    s.text((left + right) / 2, bottom + 40, "Share of the U-Net total. Non-convolution nodes (interpolate, concat, reorder) are 9% of the time", "s small", "middle")
     s.save("unet_layers")
 
 
