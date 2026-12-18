@@ -26,20 +26,6 @@ Reference: [Main scripts](#main-scripts) · [Layout](#layout) · [Credits](#cred
 
 ![Two-stage pipeline from panoramic radiograph to foramen, tooth position and clinician review](docs/figures/pipeline.svg)
 
-```
-panoramic radiograph
- └─ stage 1: YOLOv8s-seg tooth instance segmentation (imgsz 1024)                 stage1/fdi_cropped.py
-     └─ filtering → upper / lower jaw split (k-means) → FDI tooth numbering
-         └─ left and right ROI around teeth 34–36 / 44–46, down to the mandible's lower border
-             └─ unsharp mask                                                        data/mf_unsharp_mask.py
-                 └─ stage 2: segment the mental foramen (mf) and the canal (ian)
-                     ├─ U-Net with a ResNet34 encoder, 512 × 512                   stage2/kfold_unet_variants.py
-                     └─ YOLO-seg (v8 / 11 / 26, n / s, imgsz 1280)
-                         └─ keep the largest foramen region (lcc)                  stage2/mf_postproc.py
-                             └─ foramen centroid, hit rate, tooth position (Tebo & Telford)  position/mf_position.py
-                                 └─ referral: numbering flags, boundary margin      position/position_referral.py
-```
-
 The deployed version of the whole chain is one script, `deployment/deploy_pipeline.py` ([section 7](#7-deployment)).
 
 <sub>[↑ Contents](#contents)</sub>
